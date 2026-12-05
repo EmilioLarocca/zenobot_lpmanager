@@ -70,7 +70,8 @@ class World:
             o = fn(t - STEP) if t > START else fn(t)
             c = fn(t)
             mid = [fn(t - STEP + k * 60) for k in range(1, 5)]
-            out.append(Candle(t, o, max([o, c] + mid), min([o, c] + mid), c, 1000.0))
+            vol = 20_000 + (int(t // STEP) * 7919 % 13) * 60_000     # deterministic 20k..740k per 5m
+            out.append(Candle(t, o, max([o, c] + mid), min([o, c] + mid), c, float(vol)))
             t += STEP
         return out
 
@@ -117,8 +118,33 @@ class World:
             self._pos(pool, t, t + dur, rnd.choice([0.04, 0.08, 0.15, 0.3]), rnd.choice([0.5, 0.5, 1.0]),
                       rnd.choice([200, 500, 1000]), 50 if pool == POOL_A else 20, 0.03 if pool == POOL_A else 0.01)
             t += dur + rnd.choice([1, 3, 12]) * 3600
+        # scalps: seconds to minutes, tight ranges; fees vs price loss depend on volume at entry
+        rs = random.Random(11)
+        t = START + 5 * 86400
+        while t < NOW - 2 * 86400:
+            self.add_scalp(POOL_A, t, rs.choice([30, 45, 60, 90, 150, 300, 600, 1200]), rs)
+            t += rs.choice([3, 5, 8]) * 3600
         self._pos(POOL_A, NOW - 30 * 3600, None, 0.10, 0.5, 800, 50, 0.03)
         self._pos(POOL_B, NOW - 40 * 3600, None, 0.04, 0.5, 400, 20, 0.01)
+
+    def add_scalp(self, pool, created, secs, rs):
+        vol = 20_000 + (int((created // STEP - 1)) * 7919 % 13) * 60_000
+        fee = min(3.0, vol / 300_000 * 0.6 * (secs / 60) ** 0.5)      # more volume, more fees
+        price = -abs(rs.gauss(0, 0.4)) * (secs / 60) ** 0.6            # longer holds lose more to price
+        dep = rs.choice([300, 800, 2000])
+        pnl = fee + price
+        p0 = self.pool_price(pool, created)
+        d = {
+            "positionAddress": f"Scl{pool[4]}{created}".ljust(44, "1")[:44],
+            "minPrice": str(p0 * 0.96), "maxPrice": str(p0 * 1.04), "lowerBinId": -8, "upperBinId": 8,
+            "isClosed": True, "pnlUsd": str(pnl / 100 * dep), "pnlPctChange": str(pnl),
+            "allTimeDeposits": {"total": {"usd": str(dep)}, "tokenX": {"amount": "1"}, "tokenY": {"amount": "1"}},
+            "allTimeWithdrawals": {"total": {"usd": str(dep * (1 + pnl / 100))}},
+            "allTimeFees": {"total": {"usd": str(fee / 100 * dep)}},
+            "unrealizedPnl": None, "createdAt": created, "closedAt": created + secs, "poolActivePrice": str(p0),
+        }
+        self.closed[pool].append(d)
+        return d
 
     # -- HTTP routing ----------------------------------------------------------
     def pool_json(self, pool):

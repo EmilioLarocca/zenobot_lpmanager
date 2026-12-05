@@ -14,6 +14,7 @@ COMMANDS = [
     ("plan", "Plan a new position: /plan <pool> [capital]"),
     ("learn", "Re-learn from closed positions"),
     ("params", "Show the learned rules"),
+    ("scalps", "What your quick scalps teach"),
     ("help", "List commands"),
 ]
 

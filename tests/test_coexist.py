@@ -202,7 +202,7 @@ class TestLearnCommandNeverBlocks(unittest.TestCase):
         real = app.learner.collect
 
         def slow_collect(wallet):
-            app.learner.progress = {"running": True, "pool": 3, "total": 9, "added": 12, "started": time.time()}
+            app.learner.progress = {"running": True, "phase": "pools", "pool": 3, "total": 9, "added": 12, "started": time.time()}
             gate.wait(5)
             app.learner.progress = {"running": False}
             return real(wallet)
@@ -223,3 +223,16 @@ class TestLearnCommandNeverBlocks(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertTrue(any("Learning finished" in m["text"] for m in w.sent))
+
+
+class TestLearnPhases(unittest.TestCase):
+    def test_status_before_pool_counting(self):
+        from dlmm_advisor.app import App
+        cfg = Config(wallets=[WALLET], db_path=os.path.join(tempfile.mkdtemp(), "t.db"))
+        validate(cfg)
+        app = App(cfg, http=FakeHttp(World()))
+        app.learner.progress = {"running": True, "phase": "loading your list of closed positions from Meteora",
+                                "started": time.time()}
+        self.assertIn("loading your list", app.learning_status())
+        app.learn()
+        self.assertEqual(app.learning_status(), "")

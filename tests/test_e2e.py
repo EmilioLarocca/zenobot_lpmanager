@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from dlmm_advisor.app import App
 from dlmm_advisor.config import Config, validate
 from dlmm_advisor.report import advice_text, digest_text, params_text
-from fake_world import POOL_A, POOL_B, WALLET, FakeHttp, World
+from fake_world import POOL_A, WALLET, FakeHttp, World
 
 WORLD = World()
 
@@ -30,7 +30,7 @@ class TestE2E(unittest.TestCase):
 
     def test_learn(self):
         p = self.params
-        n_closed = len(WORLD.closed[POOL_A]) + len(WORLD.closed[POOL_B])
+        n_closed = sum(1 for v in WORLD.closed.values() for d in v if not d["positionAddress"].startswith("Scl"))
         self.assertEqual(p["n"], n_closed)
         self.assertGreater(p["n_sim"], n_closed * 0.8)
         a = p["regimes"]["all"]

@@ -13,7 +13,8 @@ from .config import Config
 from .learner import Learner, aggregate
 from .net import BROWSER_UA, ApiError, Http
 from .notify import Telegram, TokenConflict
-from .report import advice_text, digest_text, params_text
+from .report import advice_text, closed_card, digest_text, params_text
+from .scalps import scalps_text
 from .sources import Jupiter, Meteora, PriceFeed
 from .store import Store
 from .util import esc, mask, now
@@ -45,6 +46,7 @@ class App:
                               live_ttl=max(60, cfg.poll_minutes * 60 - 30))
         self.store = Store(cfg.db_path)
         self.learner = Learner(cfg, self.met_learn, self.feed, self.store)
+        self.learner.met_live = self.met
         self.advisor = Advisor(cfg, self.met, self.feed, self.store)
         # the advisor's OWN bot. Sending and command polling use separate sessions (two threads).
         tg_http = http or Http({"api.telegram.org"}, rpm={"api.telegram.org": 20}, penalty_s={"api.telegram.org": 30})
@@ -57,6 +59,8 @@ class App:
         self._stop = threading.Event()
         self._learn_lock = threading.Lock()
         self._cmd_slots = threading.BoundedSemaphore(3)
+        self._recent_lock = threading.Lock()
+        self._started = now()
 
     # ------------------------------------------------------------------ actions
     def learn(self, wait: bool = True) -> dict | None:
@@ -70,8 +74,9 @@ class App:
 
     def start_learning(self, notify_done: bool = True) -> bool:
         """Learn in a background thread. Returns False if a pass is already running."""
-        if self.learner.progress.get("running") or self._learn_lock.locked():
+        if self._learn_lock.locked():
             return False
+        self.learner.progress = {"running": True, "phase": "starting", "started": time.time()}
 
         def _bg():
             try:
@@ -91,19 +96,27 @@ class App:
         if not pr.get("running"):
             return ""
         mins = (time.time() - pr.get("started", time.time())) / 60
+        if pr.get("phase") != "pools":
+            return f"Learning in progress: {pr.get('phase', 'starting')} ({mins:.0f} min so far)."
         return (f"Learning in progress: pool {pr.get('pool', 0)}/{pr.get('total', 0)}, "
                 f"{pr.get('added', 0)} new closed positions analysed ({mins:.0f} min so far).")
 
     def _learn(self) -> dict:
-        added = 0
-        for w in self.cfg.wallets:
-            added += self.learner.collect(w)
-        since = now() - self.cfg.learn_days_back * 86400
-        params = aggregate(self.store.samples(since), self.cfg)
-        params["new_samples"] = added
-        self.store.save_params(params)
-        log.info("learning done: %d new closed positions, %d usable", added, params["n_sim"])
-        return params
+        self.learner.progress = {"running": True, "phase": "starting", "started": time.time()}
+        try:
+            self.learner.migrate_scalps()
+            added = 0
+            for w in self.cfg.wallets:
+                added += len(self.learner.collect(w))
+            self.learner.progress.update(phase="computing the rules from all analysed positions")
+            since = now() - self.cfg.learn_days_back * 86400
+            params = aggregate(self.store.samples(since), self.cfg)
+            params["new_samples"] = added
+            self.store.save_params(params)
+            log.info("learning done: %d new closed positions, %d usable", added, params["n_sim"])
+            return params
+        finally:
+            self.learner.progress = {"running": False}
 
     def analyze(self) -> list[Advice]:
         params = self.store.latest_params()
@@ -126,27 +139,38 @@ class App:
             self.store.snapshot(a.position, a.pool, bool(m.get("in_range")), m.get("price", 0), m.get("pnl_pct", 0),
                                 m.get("balance_usd", 0), a.action)
             self._maybe_alert(a)
-        closed = before - open_now
         new = open_now - before
         self.store.set("open_positions", sorted(open_now))
         if before and new:
             for a in advices:
                 if a.position in new:
                     self.notify("🆕 <b>New position detected</b>\n" + advice_text(a, html=True))
-        if closed and before:
-            log.info("%d position(s) closed: re-learning", len(closed))
-            params = self.learn(wait=False) or {}
-            msgs = [f"✅ <b>{len(closed)} position(s) closed</b>"]
-            for addr in closed:
-                s = next((x for x in self.store.samples() if x.get("address") == addr), None)
-                if s:
-                    msgs.append(esc(f"{s.get('pool_name', '')} {mask(addr)}: PnL {s.get('pnl_pct', 0):+.2f}% "
-                                    f"(${s.get('pnl_usd', 0):,.2f}), fees ${s.get('fees_usd', 0):,.2f}, "
-                                    f"held {s.get('hours', 0):.1f}h"))
-            msgs.append("")
-            msgs += ["• " + esc(x) for x in params.get("insights", [])[:4]]
-            self.notify("\n".join(msgs))
+        self._check_recent_closes()
         return advices
+
+    def _check_recent_closes(self) -> None:
+        """Every check: one cheap call for pools with positions closed in the last day. Anything new is
+        analysed right away (scalps included) and reported with a card."""
+        if not self._recent_lock.acquire(blocking=False):
+            return
+        try:
+            self.learner.migrate_scalps()
+            fresh: list[dict] = []
+            for w in self.cfg.wallets:
+                fresh += self.learner.recent_collect(w)
+            if not fresh:
+                return
+            params = aggregate(self.store.samples(now() - self.cfg.learn_days_back * 86400), self.cfg)
+            params["new_samples"] = len(fresh)
+            self.store.save_params(params)
+            for smp in fresh:
+                if smp.get("skip") or (smp.get("closed") or 0) < self._started - 600:
+                    continue   # only report what closed while the advisor was running
+                self.notify(closed_card(smp, params))
+        except ApiError as e:
+            log.debug("recent closes check: %s", e)
+        finally:
+            self._recent_lock.release()
 
     def _maybe_alert(self, a: Advice) -> None:
         last = self.store.last_alert(a.position)
@@ -249,7 +273,8 @@ class App:
         cmd = parts[0].split("@")[0].lower()
         if cmd in ("/start", "/help"):
             self.notify("<b>Commands</b>\n/status: analyse all open positions\n/plan &lt;pool&gt; [capital]: plan a "
-                        "new position\n/learn: re-learn from closed positions\n/params: show learned rules")
+                        "new position\n/learn: re-learn from closed positions\n/params: show learned rules\n"
+                        "/scalps: what your quick scalps teach")
         elif cmd == "/status":
             n = len(self.store.get("open_positions", []))
             self.notify(f"🔎 Analysing{f' {n}' if n else ''} open positions…")
@@ -268,9 +293,13 @@ class App:
             if st:
                 self.notify(f"⏳ {esc(st)}\nI'll message you when it's done.")
             elif self.start_learning(notify_done=True):
-                self.notify("⏳ Learning from closed positions started. I'll message you when it's done.")
+                self.notify("⏳ Learning from closed positions started. Send /learn again to see progress. "
+                            "I'll message you when it's done.")
             else:
-                self.notify("⏳ Learning is already running. I'll message you when it's done.")
+                self.notify("⏳ Learning is starting up. Send /learn again in a minute to see progress.")
+        elif cmd == "/scalps":
+            p = self.store.latest_params() or {}
+            self.notify(scalps_text(p.get("scalps"), html=True))
         elif cmd == "/params":
             st = self.learning_status()
             self.notify((f"⏳ {esc(st)}\n\n" if st else "") + params_text(self.store.latest_params(), html=True))

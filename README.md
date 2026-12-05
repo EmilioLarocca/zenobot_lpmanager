@@ -2,6 +2,14 @@
 
 A read-only analyst for your Meteora DLMM positions. Every few minutes it checks your open positions. It suggests range, size, entry, exit and rebalance (withdraw and re-add) actions. Those suggestions are based on indicators and on rules learned from your own closed positions. It sends you suggestions on Telegram, and **it never touches your funds**.
 
+## Scalps (quick, tight positions)
+
+Positions held for up to `scalp_max_minutes` (30 by default) are recognised automatically as scalps, for example a 17-bin Spot opened for a minute on a volume spike. They are analysed **after** they close and kept apart from the regular rules:
+- **Card in Telegram** within about 5 minutes of closing. It shows hold time, bins, size, fees earned against the loss from price movement, and the conditions at entry: the pool's 5-minute volume, the price move in the 30 minutes before, and whether the pool was under 1 hour old. It ends with how this trade compares with your better-performing scalps.
+- **`/scalps`** shows what your history says: win rate, fees against price loss, and results by entry volume, hold time, bin count, pre-entry pump, pool age and size, plus your best setup so far.
+- No price replay is needed. Meteora's records give fees, P&L and timing, and one request of 5-minute candles per scalp gives the entry context.
+- The same check (one cheap call every 5 minutes) also reports regular positions shortly after they close, with what an exit rule or a different width would have changed.
+
 ## Security model
 
 | Risk | How it's handled |
@@ -93,7 +101,7 @@ You can also use the Hetzner web console (the `>_` button) instead of `ssh`. Upl
 ```
 dlmm-advisor doctor                 # config + connectivity + data-format check
 dlmm-advisor learn [--reset] [--json]  # analyse closed positions, update rules (--reset: start over)
-dlmm-advisor params [--json]        # show learned rules and insights
+dlmm-advisor params [--json]        # show learned rules and insights (scalps included)
 dlmm-advisor report [--json]        # analyse open positions now
 dlmm-advisor plan <POOL> [--capital 1000]   # entry check + range/size/exit plan for a new position
 dlmm-advisor digest                 # print the daily digest
@@ -101,7 +109,7 @@ dlmm-advisor test-telegram
 ```
 These run at low priority too.
 
-**In the advisor's Telegram chat:** `/status` analyses all open positions, `/plan <pool> [capital]` plans a new position, `/learn` re-learns from closed positions, `/params` shows the learned rules, `/help` lists them.
+**In the advisor's Telegram chat:** `/status` analyses all open positions, `/plan <pool> [capital]` plans a new position, `/learn` re-learns from closed positions, `/params` shows the learned rules, `/scalps` shows what your quick scalps teach, `/help` lists them.
 
 ## Updating
 

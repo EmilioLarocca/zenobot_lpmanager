@@ -77,6 +77,17 @@ class Store:
                                    "ORDER BY closed_at", (since,)).fetchall()
         return [json.loads(r[0]) for r in rows]
 
+    def delete_samples(self, addresses: list[str]) -> None:
+        with self.lock:
+            self.db.executemany("DELETE FROM closed_samples WHERE address=?", [(a,) for a in addresses])
+            self.db.commit()
+
+    def delete_pool_signatures(self, pools: set[str]) -> None:
+        with self.lock:
+            for p in pools:
+                self.db.execute("DELETE FROM kv WHERE key LIKE 'poolsig:%' AND key LIKE ?", (f"%:{p}",))
+            self.db.commit()
+
     def reset_learning(self) -> None:
         with self.lock:
             self.db.execute("DELETE FROM closed_samples")

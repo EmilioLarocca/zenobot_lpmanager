@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .advisor import URGENCY, Advice, describe
+from .scalps import scalp_card, scalps_text
 from .util import esc, fmt_hours, fmt_pct, fmt_price, mask
 
 ICON = {"EXIT": "🔴", "REBALANCE": "🟠", "RESHAPE": "🟡", "WATCH": "🟡", "TAKE_PROFIT": "🟢", "HOLD": "⚪",
@@ -57,6 +58,9 @@ def digest_text(advices: list[Advice], params: dict | None, html: bool = False) 
         lines.append(_b("What your history says", html))
         for s in params.get("insights", [])[:6]:
             lines.append("• " + e(s))
+        sp = params.get("scalps") or {}
+        for s in sp.get("insights", [])[:3]:
+            lines.append("⚡ " + e(s))
     return "\n".join(lines)
 
 
@@ -77,6 +81,10 @@ def params_text(p: dict | None, html: bool = False) -> str:
             f"out-of-range → {r.get('oor_action', '?')}"
             f"{(' after ' + fmt_hours(r['oor_hours'])) if r.get('oor_hours') else ' (wait for return)'}"
             f" | typical hold {fmt_hours(r.get('hold_hours'))}"))
+    sp = p.get("scalps") or {}
+    if sp.get("n"):
+        lines.append("")
+        lines.append(scalps_text(sp, html))
     pools = p.get("pools", {})
     if pools.get("best"):
         lines.append(e("Best pools: " + ", ".join(f"{n} ${v:,.0f} ({c})" for n, v, c, _ in pools["best"])))
@@ -86,4 +94,40 @@ def params_text(p: dict | None, html: bool = False) -> str:
     lines.append("")
     for s in p.get("insights", []):
         lines.append("• " + e(s))
+    return "\n".join(lines)
+
+
+def closed_card(s: dict, params: dict | None) -> str:
+    """Card sent shortly after any position closes."""
+    if s.get("kind") == "scalp":
+        return scalp_card(s, (params or {}).get("scalps"))
+    lines = [f"✅ <b>Position closed</b> · {esc(s.get('pool_name', ''))} · {mask(s['address'])}",
+             esc(f"Held {fmt_hours(s.get('hours'))} · PnL {fmt_pct(s.get('pnl_pct'), 2)} (${s.get('pnl_usd', 0):,.2f}) · "
+                 f"fees ${s.get('fees_usd', 0):,.2f}")]
+    if s.get("exit_side"):
+        side = {"in": "in range", "above": "above the range", "below": "below the range"}[s["exit_side"]]
+        lines.append(esc(f"Closed with the price {side}; in range {s.get('inrange_frac', 0) * 100:.0f}% of the time"))
+    ex = s.get("exit") or {}
+    if ex and s.get("hold_ret") is not None:
+        best = max(ex, key=ex.get)
+        gain = (ex[best] - s["hold_ret"]) * 100
+        if gain >= 0.5:
+            parts = dict(p.split("=") for p in best.split("|"))
+            rule = []
+            if parts.get("oor", "inf") != "inf":
+                rule.append(f"leaving after {parts['oor']}h out of range")
+            if parts.get("sl", "inf") != "inf":
+                rule.append(f"a {float(parts['sl']) * 100:g}% stop")
+            if rule:
+                lines.append("• " + esc(f"In hindsight, {' and '.join(rule)} would have added {gain:+.1f} pts."))
+    w = s.get("width") or {}
+    if w and s.get("width_mult_actual"):
+        best_m = max(w, key=w.get)
+        gain = (w[best_m] - s["hold_ret"]) * 100 if s.get("hold_ret") is not None else 0
+        if gain >= 0.5:
+            kind = "wider" if float(best_m) > s["width_mult_actual"] else "tighter"
+            lines.append("• " + esc(f"A {kind} range ({best_m}× volatility instead of {s['width_mult_actual']:.1f}×) "
+                                    f"would have added {gain:+.1f} pts."))
+    if s.get("skip"):
+        lines.append(esc(f"(Not replayed: {s['skip']})"))
     return "\n".join(lines)

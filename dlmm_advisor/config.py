@@ -55,6 +55,7 @@ class Config:
     crash_1h_pct: float = 20.0
     risk_aversion: float = 0.25
     learn_days_back: int = 180
+    scalp_max_minutes: float = 30.0   # positions held up to this long are analysed as scalps
     min_samples: int = 8
     shrinkage_k: float = 5.0
     # telegram

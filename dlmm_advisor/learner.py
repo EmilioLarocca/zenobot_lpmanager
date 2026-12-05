@@ -24,6 +24,7 @@ from .model import Policy, RangeModel, bins_for, range_from_width, simulate
 from .net import ApiError
 from .sources import (SOL_MINT, STABLE_MINTS, TF_SEC, Candle, Meteora, PoolInfo, Position, PriceFeed,
                       pick_history_tf)
+from .scalps import aggregate_scalps, build_scalp_sample, context_window, is_scalp
 from .store import Store
 from .util import clamp, mean, median, now, stdev, to_float
 
@@ -93,6 +94,10 @@ class PoolHistory:
         # illiquid pools skip empty candles: accept partial coverage
         return sl if len(sl) >= max(3, 0.2 * (end - start) / sec) else []
 
+    def window(self, start: int, end: int, sec: int = 300) -> list[Candle]:
+        d = self.data.get(sec) or {}
+        return [d[t] for t in sorted(d) if start <= t <= end]
+
     def path(self, created: int, closed: int) -> tuple[list[Candle], str, int]:
         """Price path at the planned size; if Meteora has nothing there, try the next coarser sizes."""
         nat, sec = path_native(closed - created)
@@ -124,34 +129,47 @@ class Learner:
         self.met = met
         self.feed = feed
         self.store = store
+        self.met_live: Meteora | None = None   # set by the app: recent checks use the live budget
         self.progress: dict = {"running": False}
 
     # ------------------------------------------------------------------ collect
-    def collect(self, wallet: str) -> int:
-        added = 0
+    def collect(self, wallet: str, days_back: int | None = None, quiet: bool = False,
+                met: Meteora | None = None) -> list[dict]:
+        """Analyse closed positions not seen before. Returns the new samples.
+
+        days_back=None: the full history window (learn_days_back). A small days_back (e.g. 1) is the
+        cheap check run every few minutes to pick up positions you just closed."""
+        days = days_back or self.cfg.learn_days_back
+        met = met or self.met
+        new_samples: list[dict] = []
+        if not quiet:
+            self.progress.update(running=True, phase="loading your list of closed positions from Meteora")
+            self.progress.setdefault("started", time.time())
         try:
-            pools = self.met.closed_portfolio(wallet, self.cfg.learn_days_back)
+            pools = met.closed_portfolio(wallet, days)
         except ApiError as e:
-            log.error("closed portfolio fetch failed: %s", e)
-            return 0
+            log.log(logging.DEBUG if quiet else logging.ERROR, "closed portfolio fetch failed: %s", e)
+            return []
         total = len(pools)
         changed = 0
         t0 = last_log = time.time()
-        self.progress = {"running": True, "pool": 0, "total": total, "added": 0, "started": t0}
-        log.info("learning: %d pools with closed positions in the last %d days", total, self.cfg.learn_days_back)
+        if not quiet:
+            self.progress.update(running=True, phase="pools", pool=0, total=total, added=0)
+            log.info("learning: %d pools with closed positions in the last %d days", total, days)
         for n, item in enumerate(pools, 1):
-            self.progress.update(pool=n, added=added)
+            if not quiet:
+                self.progress.update(pool=n, added=len(new_samples))
             addr = item.get("poolAddress")
             if not addr:
                 continue
             # skip pools whose summary did not change since they were fully learned
-            sig_key = f"poolsig:{addr}"
+            sig_key = f"poolsig:{days}:{addr}"
             sig = json.dumps(item, sort_keys=True, default=str)
             if self.store.get(sig_key) == sig:
                 continue
             changed += 1
             try:
-                positions = self.met.positions(addr, wallet, "closed")
+                positions = met.positions(addr, wallet, "closed")
             except ApiError as e:
                 log.warning("positions for pool %s failed: %s", addr[:8], e)
                 continue
@@ -163,40 +181,63 @@ class Learner:
                     pool.bin_step = 1
                 for p in todo:
                     if not (p.created and p.closed):
-                        self._fill_times(p)
+                        self._fill_times(p, met)
                 wanted = []
                 for p in todo:
-                    if p.created and p.closed:
+                    if not (p.created and p.closed):
+                        continue
+                    if is_scalp(p, self.cfg.scalp_max_minutes):
+                        wanted.append(context_window(p))
+                    else:
                         nat, sec = path_native(p.closed - p.created)
                         wanted += [(PRE_NATIVE, p.created - PRE_N * PRE_SEC, p.created), (nat, p.created - sec, p.closed)]
-                hist = PoolHistory(self.met, addr, wanted) if wanted else None
+                hist = PoolHistory(met, addr, wanted) if wanted else None
                 for pos in todo:
                     try:
-                        s = self.build_sample(pool, pos, hist)
+                        smp = self.build_sample(pool, pos, hist)
                     except ApiError as e:
                         log.warning("sample %s skipped for now (API): %s", pos.address[:8], e)
                         complete = False
                         continue
                     except Exception:
                         log.exception("sample %s failed", pos.address[:8])
-                        s = {"address": pos.address, "pool": pool.address, "skip": "error"}
-                    self.store.put_sample(pos.address, pool.address, pos.closed, s)
-                    added += 1
+                        smp = {"address": pos.address, "pool": pool.address, "skip": "error"}
+                    self.store.put_sample(pos.address, pool.address, pos.closed, smp)
+                    new_samples.append(smp)
             if complete:
                 self.store.set(sig_key, sig)
-            if changed % 10 == 0 or time.time() - last_log > 60:
+            if not quiet and (changed % 10 == 0 or time.time() - last_log > 60):
                 last_log = time.time()
                 log.info("learning: pool %d/%d, %d new closed positions so far (%.0f min)",
-                         n, total, added, (time.time() - t0) / 60)
-        self.progress = {"running": False}
-        log.info("learning: %d pools checked (%d changed), %d new closed positions", total, changed, added)
-        return added
+                         n, total, len(new_samples), (time.time() - t0) / 60)
+        if not quiet or new_samples:
+            log.info("learning: %d pools checked (%d changed), %d new closed positions", total, changed, len(new_samples))
+        return new_samples
 
-    def _fill_times(self, pos: Position) -> None:
+    def recent_collect(self, wallet: str) -> list[dict]:
+        """Positions closed in the last day, checked every few minutes (cheap: one call when nothing changed)."""
+        return self.collect(wallet, days_back=1, quiet=True, met=self.met_live or self.met)
+
+    def migrate_scalps(self) -> int:
+        """One-time: positions short enough to be scalps were skipped or replayed as regular positions
+        by older versions. Forget them (and their pools' summaries) so they are analysed as scalps."""
+        if self.store.get("migration:scalps_v1"):
+            return 0
+        limit = self.cfg.scalp_max_minutes * 60
+        redo = [x for x in self.store.samples() if x.get("kind") != "scalp" and x.get("created") and x.get("closed")
+                and x["closed"] - x["created"] <= limit]
+        self.store.delete_samples([x["address"] for x in redo])
+        self.store.delete_pool_signatures({x["pool"] for x in redo})
+        self.store.set("migration:scalps_v1", True)
+        if redo:
+            log.info("scalps: %d short positions will be re-analysed as scalps", len(redo))
+        return len(redo)
+
+    def _fill_times(self, pos: Position, met: Meteora | None = None) -> None:
         if pos.created and pos.closed:
             return
         try:
-            ev = self.met.position_events(pos.address)
+            ev = (met or self.met).position_events(pos.address)
         except ApiError:
             return
         ts = sorted(int(to_float(e.get("blockTime"))) for e in ev if e.get("blockTime"))
@@ -221,6 +262,9 @@ class Learner:
             base["quote_pnl_pct"] = pos.pnl_sol_pct
         else:
             base["quote_pnl_pct"] = None
+        if pos.created and pos.closed and is_scalp(pos, cfg.scalp_max_minutes):
+            ctx = hist.window(pos.created - 2 * 3600, pos.created + 300) if hist is not None else []
+            return build_scalp_sample(base, pool, pos, ctx)
         if not (pos.created and pos.closed and pos.min_price > 0 and pos.max_price >= pos.min_price):
             base["skip"] = "missing time or range"
             return base
@@ -395,7 +439,9 @@ def bbpos_bucket(v):
 
 def aggregate(samples: list[dict], cfg: Config) -> dict:
     lam, k = cfg.risk_aversion, cfg.shrinkage_k
-    valid = [s for s in samples if not s.get("skip") and s.get("deposits_usd", 0) > 0]
+    usable = [s for s in samples if not s.get("skip") and s.get("deposits_usd", 0) > 0]
+    scalps = [s for s in usable if s.get("kind") == "scalp"]
+    valid = [s for s in usable if s.get("kind") != "scalp"]      # regular positions: scalps have their own rules
     sims = [s for s in valid if s.get("sim")]
     out: dict = {"created": now(), "n": len(valid), "n_sim": len(sims),
                  "provisional": len(sims) < cfg.min_samples, "regimes": {}, "insights": []}
@@ -504,6 +550,7 @@ def aggregate(samples: list[dict], cfg: Config) -> dict:
     out["exit_sides"] = {kk: {"n": len(v), "avg_pnl_pct": mean(v)} for kk, v in sides.items()}
 
     out["insights"] = insights(out, sims, g_hold, cfg)
+    out["scalps"] = aggregate_scalps(scalps)
     return out
 
 

@@ -38,6 +38,7 @@ min_pool_fee_tvl_24h_pct = 0.5
 crash_1h_pct = 20           # -X% in 1h = urgent exit alert
 risk_aversion = 0.25        # penalty on downside deviation when choosing rules
 learn_days_back = 180       # history window (max 365)
+scalp_max_minutes = 30      # positions held up to this long are analysed as scalps (separate rules)
 min_samples = 8             # closed positions before learned rules get full weight
 shrinkage_k = 5
 
