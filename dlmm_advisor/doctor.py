@@ -108,7 +108,8 @@ def doctor(app) -> int:
         _ok(f"Jupiter budget {cfg.jup_rpm:g}/min (pauses {cfg.jup_penalty_minutes:g} min after any 429)")
     else:
         _ok("Jupiter is never contacted (Meteora-only prices): zero impact on zenobot's Jupiter limits")
-    _ok(f"Meteora {cfg.meteora_rpm:g}/min, no inbound ports")
+    _ok(f"Meteora: learning {cfg.meteora_rpm:g}/min + live checks {cfg.meteora_live_rpm:g}/min "
+        f"(Meteora allows ~1800/min), no inbound ports")
     _ok(f"calls made by this check: {dict(app.http.stats)}")
     print("\nAll good." if not fails else f"\n{fails} problem(s).")
     return 1 if fails else 0

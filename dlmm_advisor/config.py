@@ -34,7 +34,8 @@ class Config:
     jup_api_key: str = ""
     meteora_base: str = "https://dlmm.datapi.meteora.ag"
     jup_rpm: float = 6.0       # Jupiter calls/minute (shared server IP with the alert bot: keep low)
-    meteora_rpm: float = 120.0  # Meteora calls/minute (zenobot budgets 300/min; Meteora allows ~1800/min)
+    meteora_rpm: float = 120.0  # Meteora calls/minute for LEARNING (zenobot budgets 300/min; Meteora ~1800/min)
+    meteora_live_rpm: float = 60.0  # separate Meteora budget for live checks and Telegram commands
     jup_penalty_minutes: float = 15.0  # pause Jupiter this long after any 429
     jup_ipv6: bool = True      # call Jupiter over IPv6 = a different IP than zenobot (falls back to IPv4)
     jup_ipv6_source: str = "::"  # "::" = server's default IPv6; or a specific address of your /64
@@ -151,4 +152,5 @@ def validate(cfg: Config) -> None:
     cfg.candles = max(60, min(int(cfg.candles), 1000))
     cfg.jup_rpm = max(0.5, min(float(cfg.jup_rpm), 12.0))       # hard ceiling to protect the shared IP
     cfg.meteora_rpm = max(1.0, min(float(cfg.meteora_rpm), 120.0))
+    cfg.meteora_live_rpm = max(1.0, min(float(cfg.meteora_live_rpm), 120.0))
     cfg.poll_minutes = max(1, int(cfg.poll_minutes))

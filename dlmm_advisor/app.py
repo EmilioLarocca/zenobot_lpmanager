@@ -32,16 +32,19 @@ class App:
             headers[jup_host]["x-api-key"] = cfg.jup_api_key
         self.http = http or Http(
             cfg.allowed_hosts - {"api.telegram.org"},
-            rpm={jup_host: cfg.jup_rpm, met_host: cfg.meteora_rpm},
+            rpm={jup_host: cfg.jup_rpm, met_host: cfg.meteora_live_rpm},
             penalty_s={jup_host: cfg.jup_penalty_minutes * 60, met_host: 300},
             extra_headers=headers,
             ipv6_hosts={jup_host: cfg.jup_ipv6_source} if cfg.jup_ipv6 and cfg.uses_jupiter else None)
+        # learning gets its OWN client and budget, so background learning never delays live checks or commands
+        self.http_learn = http or Http({met_host}, rpm={met_host: cfg.meteora_rpm}, penalty_s={met_host: 300})
         self.met = Meteora(self.http, cfg.meteora_base)
+        self.met_learn = Meteora(self.http_learn, cfg.meteora_base)
         self.jup = Jupiter(self.http, cfg.jup_base)
         self.feed = PriceFeed(self.jup if cfg.uses_jupiter else None, self.met, cfg.price_source, cfg.history_price_source,
                               live_ttl=max(60, cfg.poll_minutes * 60 - 30))
         self.store = Store(cfg.db_path)
-        self.learner = Learner(cfg, self.met, self.feed, self.store)
+        self.learner = Learner(cfg, self.met_learn, self.feed, self.store)
         self.advisor = Advisor(cfg, self.met, self.feed, self.store)
         # the advisor's OWN bot. Sending and command polling use separate sessions (two threads).
         tg_http = http or Http({"api.telegram.org"}, rpm={"api.telegram.org": 20}, penalty_s={"api.telegram.org": 30})
@@ -248,6 +251,8 @@ class App:
             self.notify("<b>Commands</b>\n/status: analyse all open positions\n/plan &lt;pool&gt; [capital]: plan a "
                         "new position\n/learn: re-learn from closed positions\n/params: show learned rules")
         elif cmd == "/status":
+            n = len(self.store.get("open_positions", []))
+            self.notify(f"🔎 Analysing{f' {n}' if n else ''} open positions…")
             adv = self.analyze()
             st = self.learning_status()
             body = "\n\n".join(advice_text(a, html=True) for a in adv) or "No open positions."
