@@ -1,0 +1,469 @@
+"""Learns from your CLOSED positions.
+
+For every closed position we rebuild the price path it lived through, calibrate a fee rate
+so the model reproduces the fees you actually earned, then replay counterfactuals:
+
+* width grid    - same entry, same placement, wider/narrower range (in volatility units)
+* exit grid     - exit after N hours out of range and/or at a stop loss
+* rebalance grid- withdraw & re-add centred on price after N hours out of range (minus cost)
+
+Aggregating these across positions (per market regime at entry, shrunk toward the global
+answer when samples are few) gives the parameters the live advisor uses.
+"""
+from __future__ import annotations
+
+import logging
+import math
+from collections import defaultdict
+
+from .config import Config
+from .indicators import snapshot
+from .model import Policy, RangeModel, bins_for, range_from_width, simulate
+from .net import ApiError
+from .sources import SOL_MINT, STABLE_MINTS, TF_SEC, Meteora, PoolInfo, Position, PriceFeed, pick_history_tf
+from .store import Store
+from .util import clamp, mean, median, now, stdev, to_float
+
+log = logging.getLogger(__name__)
+
+WIDTH_MULTS = [0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0]
+OOR_GRID = [0.5, 1, 2, 4, 8, 12, 24, 48, None]
+SL_GRID = [0.03, 0.05, 0.08, 0.12, 0.2, None]
+RB_GRID = [0.5, 1, 2, 4, 8, 12, 24]
+REGIMES = ("range", "trend_up", "trend_down")
+HOLD_KEY = Policy().key()
+
+
+def pool_from_portfolio(item: dict) -> PoolInfo:
+    return PoolInfo(
+        address=item.get("poolAddress", ""),
+        name=f"{item.get('tokenX', 'X')}-{item.get('tokenY', 'Y')}",
+        mint_x=item.get("tokenXMint", ""), mint_y=item.get("tokenYMint", ""),
+        sym_x=item.get("tokenX", "X"), sym_y=item.get("tokenY", "Y"),
+        bin_step=int(to_float(item.get("binStep"))), base_fee_pct=to_float(item.get("baseFee")),
+    )
+
+
+class Learner:
+    def __init__(self, cfg: Config, met: Meteora, feed: PriceFeed, store: Store):
+        self.cfg = cfg
+        self.met = met
+        self.feed = feed
+        self.store = store
+
+    # ------------------------------------------------------------------ collect
+    def collect(self, wallet: str) -> int:
+        added = 0
+        try:
+            pools = self.met.closed_portfolio(wallet, self.cfg.learn_days_back)
+        except ApiError as e:
+            log.error("closed portfolio fetch failed: %s", e)
+            return 0
+        for item in pools:
+            addr = item.get("poolAddress")
+            if not addr:
+                continue
+            try:
+                positions = self.met.positions(addr, wallet, "closed")
+            except ApiError as e:
+                log.warning("positions for pool %s failed: %s", addr, e)
+                continue
+            todo = [p for p in positions if p.is_closed and not self.store.has_sample(p.address)]
+            if not todo:
+                continue
+            try:
+                pool = self.met.pool(addr)
+            except ApiError:
+                pool = pool_from_portfolio(item)
+            if not pool.bin_step:
+                pool.bin_step = int(to_float(item.get("binStep"))) or 1
+            for pos in todo:
+                try:
+                    s = self.build_sample(pool, pos)
+                except ApiError as e:
+                    log.warning("sample %s skipped for now (API): %s", pos.address[:8], e)
+                    continue
+                except Exception:
+                    log.exception("sample %s failed", pos.address[:8])
+                    s = {"address": pos.address, "pool": pool.address, "skip": "error"}
+                self.store.put_sample(pos.address, pool.address, pos.closed, s)
+                added += 1
+        return added
+
+    def _fill_times(self, pos: Position) -> None:
+        if pos.created and pos.closed:
+            return
+        try:
+            ev = self.met.position_events(pos.address)
+        except ApiError:
+            return
+        ts = sorted(int(to_float(e.get("blockTime"))) for e in ev if e.get("blockTime"))
+        if ts:
+            pos.created = pos.created or ts[0]
+            pos.closed = pos.closed or ts[-1]
+
+    def build_sample(self, pool: PoolInfo, pos: Position) -> dict:
+        cfg = self.cfg
+        self._fill_times(pos)
+        base = {
+            "address": pos.address, "pool": pool.address, "pool_name": pool.label, "bin_step": pool.bin_step,
+            "stable_quote": pool.mint_y in STABLE_MINTS, "created": pos.created, "closed": pos.closed,
+            "min_price": pos.min_price, "max_price": pos.max_price, "deposits_usd": pos.deposits_usd,
+            "withdrawals_usd": pos.withdrawals_usd, "fees_usd": pos.fees_total_usd, "pnl_usd": pos.pnl_usd,
+            "pnl_pct": pos.pnl_pct, "pnl_sol_pct": pos.pnl_sol_pct,
+        }
+        # PnL measured in the pool's quote token (what the model simulates)
+        if pool.mint_y in STABLE_MINTS:
+            base["quote_pnl_pct"] = pos.pnl_pct
+        elif pool.mint_y == SOL_MINT and pos.pnl_sol_pct is not None:
+            base["quote_pnl_pct"] = pos.pnl_sol_pct
+        else:
+            base["quote_pnl_pct"] = None
+        if not (pos.created and pos.closed and pos.min_price > 0 and pos.max_price >= pos.min_price):
+            base["skip"] = "missing time or range"
+            return base
+        duration = pos.closed - pos.created
+        base["hours"] = duration / 3600
+        base["fee_apr_pct"] = (pos.fees_total_usd / pos.deposits_usd * 8760 / max(base["hours"], 0.25) * 100
+                               if pos.deposits_usd > 0 else None)
+
+        # indicators at entry on the live timeframe (so live and learned features match)
+        tf_live = cfg.timeframe
+        pre, _ = self.feed.candles(pool, tf_live, 150, end=pos.created)
+        snap = snapshot(pre, TF_SEC[tf_live])
+        base["regime"] = snap.regime
+        base["entry"] = {k: getattr(snap, k) for k in
+                         ("atr_pct", "vol_pct", "rsi", "adx", "bb_width_pct", "bb_pos", "ema_slope_pct",
+                          "change_24h_pct")}
+
+        # price path during the position's life
+        tf_h = pick_history_tf(duration, 800)
+        cs, src = self.feed.candles_between(pool, tf_h, pos.created, pos.closed)
+        base["path_tf"], base["path_src"] = tf_h, src
+        cs = [c for c in cs if c.c > 0]
+        if len(cs) < 3 or duration < 2 * TF_SEC[tf_h]:
+            base["skip"] = "too short or no price data"
+            return base
+        s_idx = max(i for i, c in enumerate(cs) if c.t <= pos.created) if cs[0].t <= pos.created else 0
+        e_idx = max(i for i, c in enumerate(cs) if c.t <= pos.closed)
+        if e_idx - s_idx < 2:
+            base["skip"] = "too few candles"
+            return base
+        tfh = TF_SEC[tf_h] / 3600
+        p0, p1 = cs[s_idx].c, cs[e_idx].c
+        mid = math.sqrt(pos.min_price * pos.max_price)
+        if src == "jupiter" and not (mid / 4 <= p0 <= mid * 4):
+            # Jupiter USD ratio does not match the pool's price units: use the pool's own OHLCV
+            self.feed.mark_bad(pool.address)
+            return self.build_sample(pool, pos)
+
+        actual = RangeModel(pos.min_price, pos.max_price, pool.bin_step, p_ref=p0)
+        rel0 = clamp(actual.rel_position(p0), 0.0, 1.0)
+        fees_frac = pos.fees_total_usd / pos.deposits_usd if pos.deposits_usd > 0 else 0.0
+        probe = simulate(cs, s_idx, e_idx, actual, 0.0, Policy(), tfh)
+        fee_rate = fees_frac / probe.fee_units if probe.fee_units > 0 else 0.0
+        hold = simulate(cs, s_idx, e_idx, actual, fee_rate, Policy(), tfh)
+
+        base.update({
+            "p0": p0, "p_exit": p1, "rel0": rel0, "bins": actual.n, "fee_rate_h": fee_rate,
+            "width_pct": (pos.max_price / pos.min_price - 1) * 100,
+            "inrange_frac": hold.inrange_h / hold.hours if hold.hours else 0.0,
+            "exit_side": "in" if actual.in_range(p1) else ("above" if p1 > pos.max_price else "below"),
+            "hold_ret": hold.ret, "max_dd": hold.max_dd,
+            "model_err_pp": (hold.ret * 100 - base["quote_pnl_pct"]) if base["quote_pnl_pct"] is not None else None,
+        })
+
+        sigma = (snap.sigma_pct or 0) / 100
+        h_candles = duration / TF_SEC[tf_live]
+        sigma_h = sigma * math.sqrt(max(h_candles, 1))
+        base["sigma_h"] = sigma_h
+        width: dict[str, float] = {}
+        if sigma_h > 0:
+            base["width_mult_actual"] = actual.log_width / (2 * sigma_h)
+            for m in WIDTH_MULTS:
+                lw = 2 * m * sigma_h
+                pl, pu = range_from_width(p0, lw, rel0)
+                n_alt = bins_for(lw, pool.bin_step)
+                # fees scale with liquidity concentration: same capital over fewer bins earns more per bin
+                fr = fee_rate * clamp(actual.n / n_alt, 0.02, 20.0)
+                alt = RangeModel(pl, pu, pool.bin_step, p_ref=p0)
+                width[f"{m:g}"] = simulate(cs, s_idx, e_idx, alt, fr, Policy(), tfh).ret
+        exits: dict[str, float] = {}
+        for oor in OOR_GRID:
+            for sl in SL_GRID:
+                pol = Policy(oor_exit_h=oor, stop_loss=sl)
+                exits[pol.key()] = simulate(cs, s_idx, e_idx, actual, fee_rate, pol, tfh).ret
+        reb: dict[str, float] = {}
+        cost = cfg.rebalance_cost_pct / 100
+        for rb in RB_GRID:
+            pol = Policy(rebalance_after_h=rb, rebalance_cost=cost)
+            reb[f"{rb:g}"] = simulate(cs, s_idx, e_idx, actual, fee_rate, pol, tfh).ret
+        base.update({"width": width, "exit": exits, "rebalance": reb, "sim": True})
+        return base
+
+
+# ---------------------------------------------------------------------- aggregate
+def _score(rets: list[float], lam: float) -> float | None:
+    """Mean return minus a penalty on downside deviation (losses hurt, upside variance doesn't)."""
+    if not rets:
+        return None
+    down = math.sqrt(sum(min(r, 0.0) ** 2 for r in rets) / len(rets))
+    return (mean(rets) or 0) - lam * down
+
+
+def _paired_gain(samples: list[dict], field: str, key: str, min_pp: float = 0.2, z: float = 1.0) -> tuple[bool, float]:
+    """Is `key` in `field` better than what you actually did (hold_ret), position by position?
+
+    Requires the mean paired improvement to be >= min_pp percentage points AND >= z standard errors.
+    """
+    diffs = [s[field][key] - s["hold_ret"] for s in samples if key in (s.get(field) or {})]
+    if len(diffs) < 3:
+        return False, 0.0
+    m = mean(diffs) or 0.0
+    se = (stdev(diffs) or 0.0) / math.sqrt(len(diffs))
+    return (m * 100 >= min_pp and m >= z * se), m * 100
+
+
+def _grid_scores(samples: list[dict], field: str, lam: float) -> dict[str, tuple[float, int]]:
+    acc: dict[str, list[float]] = defaultdict(list)
+    for s in samples:
+        for k, v in (s.get(field) or {}).items():
+            acc[k].append(v)
+    return {k: (_score(v, lam), len(v)) for k, v in acc.items() if v}
+
+
+def _blend(local: dict, glob: dict, k: float) -> dict[str, float]:
+    out = {}
+    for key, (gs, _) in glob.items():
+        ls, n = local.get(key, (None, 0))
+        out[key] = gs if ls is None else (n * ls + k * gs) / (n + k)
+    return out
+
+
+def _parse_policy_key(key: str) -> dict:
+    d = {}
+    for part in key.split("|"):
+        name, val = part.split("=")
+        d[name] = None if val == "inf" else float(val)
+    return d
+
+
+def _kelly(pnls_pct: list[float]) -> tuple[float, float, float, float]:
+    wins = [p for p in pnls_pct if p > 0]
+    losses = [-p for p in pnls_pct if p <= 0]
+    if not pnls_pct:
+        return 0.0, 0.0, 0.0, 0.0
+    p = len(wins) / len(pnls_pct)
+    aw = mean(wins) or 0.0
+    al = mean(losses) or 0.0
+    if al <= 0:
+        return p, aw, al, 1.0 if aw > 0 else 0.0
+    b = aw / al
+    return p, aw, al, (p - (1 - p) / b) if b > 0 else -1.0
+
+
+def _bucket(v: float | None, edges: list[float], labels: list[str]) -> str | None:
+    if v is None:
+        return None
+    for e, lab in zip(edges, labels):
+        if v < e:
+            return lab
+    return labels[-1]
+
+
+def rsi_bucket(v):
+    return _bucket(v, [30, 45, 55, 70], ["<30", "30-45", "45-55", "55-70", ">70"])
+
+
+def bbpos_bucket(v):
+    return _bucket(v, [0.2, 0.8], ["low band", "mid band", "high band"])
+
+
+def aggregate(samples: list[dict], cfg: Config) -> dict:
+    lam, k = cfg.risk_aversion, cfg.shrinkage_k
+    valid = [s for s in samples if not s.get("skip") and s.get("deposits_usd", 0) > 0]
+    sims = [s for s in valid if s.get("sim")]
+    out: dict = {"created": now(), "n": len(valid), "n_sim": len(sims),
+                 "provisional": len(sims) < cfg.min_samples, "regimes": {}, "insights": []}
+
+    g_width = _grid_scores(sims, "width", lam)
+    g_exit = _grid_scores(sims, "exit", lam)
+    g_reb = _grid_scores(sims, "rebalance", lam)
+    g_hold = [s["hold_ret"] for s in sims]
+
+    groups = {"all": valid}
+    for r in REGIMES:
+        groups[r] = [s for s in valid if s.get("regime") == r]
+
+    for name, grp in groups.items():
+        gs = [s for s in grp if s.get("sim")]
+        if name == "all":
+            w = {kk: v for kk, (v, _) in g_width.items()}
+            ex = {kk: v for kk, (v, _) in g_exit.items()}
+            rb = {kk: v for kk, (v, _) in g_reb.items()}
+        else:
+            w = _blend(_grid_scores(gs, "width", lam), g_width, k)
+            ex = _blend(_grid_scores(gs, "exit", lam), g_exit, k)
+            rb = _blend(_grid_scores(gs, "rebalance", lam), g_reb, k)
+        pnls = [s["pnl_pct"] for s in grp]
+        p, aw, al, kelly = _kelly(pnls)
+        hours = [s["hours"] for s in grp if s.get("hours")]
+        reg: dict = {
+            "n": len(grp), "n_sim": len(gs), "win_rate": p, "avg_win_pct": aw, "avg_loss_pct": al,
+            "kelly": kelly, "avg_pnl_pct": mean(pnls), "total_pnl_usd": sum(s["pnl_usd"] for s in grp),
+            "hold_hours": median(hours), "fee_apr_pct": median([s["fee_apr_pct"] for s in grp if s.get("fee_apr_pct")]),
+            "inrange_frac": mean([s["inrange_frac"] for s in gs if "inrange_frac" in s]),
+            "width_mult_actual": median([s["width_mult_actual"] for s in gs if s.get("width_mult_actual")]),
+        }
+        test_set = gs if len(gs) >= 5 else sims
+        if w:
+            best_m = max(w, key=w.get)
+            ok, gain = _paired_gain(test_set, "width", best_m)
+            reg["width_curve"] = {kk: round(v * 100, 3) for kk, v in sorted(w.items(), key=lambda x: float(x[0]))}
+            reg["width_best_grid"] = float(best_m)
+            reg["width_gain_pp"] = gain
+            reg["width_changed"] = ok
+            # only move away from your own habit when the evidence is clear
+            reg["width_mult"] = float(best_m) if ok else (reg["width_mult_actual"] or cfg.default_width_mult)
+        if ex:
+            best_ex = max(ex, key=ex.get)
+            ok_ex, gain_ex = _paired_gain(test_set, "exit", best_ex) if best_ex != HOLD_KEY else (False, 0.0)
+            pol = _parse_policy_key(best_ex) if ok_ex else {"oor": None, "sl": None}
+            reg["exit_policy"] = best_ex if ok_ex else HOLD_KEY
+            reg["exit_gain_pp"] = gain_ex
+            reg["stop_loss_pct"] = pol["sl"] * 100 if pol["sl"] is not None else None
+            reg["oor_exit_hours"] = pol["oor"]
+            oor_only = {kk: v for kk, v in ex.items() if _parse_policy_key(kk)["oor"] is not None
+                        and _parse_policy_key(kk)["sl"] is None}
+            best_oor = max(oor_only, key=oor_only.get) if oor_only else None
+            best_rb = max(rb, key=rb.get) if rb else None
+            options = {"hold": (ex.get(HOLD_KEY), True)}
+            if best_oor:
+                options["exit"] = (oor_only[best_oor], _paired_gain(test_set, "exit", best_oor)[0])
+            if best_rb:
+                options["rebalance"] = (rb[best_rb], _paired_gain(test_set, "rebalance", best_rb)[0])
+            valid_opts = {kk: v for kk, (v, sig) in options.items() if v is not None and sig}
+            choice = max(valid_opts, key=valid_opts.get) if valid_opts else "hold"
+            reg["oor_action"] = choice
+            reg["oor_options_pct"] = {kk: round(v * 100, 3) for kk, (v, _) in options.items() if v is not None}
+            reg["oor_hours"] = (float(best_rb) if choice == "rebalance" else
+                                _parse_policy_key(best_oor)["oor"] if choice == "exit" and best_oor else None)
+            reg["rebalance_curve"] = {kk: round(v * 100, 3) for kk, v in sorted(rb.items(), key=lambda x: float(x[0]))}
+        out["regimes"][name] = reg
+
+    # entry timing statistics (actual results)
+    entry: dict = {}
+    for label, fn, key in (("rsi", rsi_bucket, "rsi"), ("bb_pos", bbpos_bucket, "bb_pos")):
+        acc = defaultdict(list)
+        for s in valid:
+            b = fn((s.get("entry") or {}).get(key))
+            if b:
+                acc[b].append(s["pnl_pct"])
+        entry[label] = {b: {"n": len(v), "avg_pnl_pct": mean(v), "win_rate": sum(x > 0 for x in v) / len(v)}
+                        for b, v in acc.items()}
+    out["entry"] = entry
+
+    # model calibration
+    errs = [abs(s["model_err_pp"]) for s in sims if s.get("model_err_pp") is not None]
+    out["calibration"] = {"n": len(errs), "median_abs_err_pp": median(errs)}
+
+    # pools
+    by_pool = defaultdict(list)
+    for s in valid:
+        by_pool[s.get("pool_name") or s["pool"][:6]].append(s)
+    ranked = sorted(((n, sum(x["pnl_usd"] for x in v), len(v), mean([x["pnl_pct"] for x in v]))
+                     for n, v in by_pool.items()), key=lambda x: x[1])
+    out["pools"] = {"worst": ranked[:3], "best": ranked[::-1][:3]}
+
+    # rebalance chains (close + reopen in same pool within 30 min)
+    chains = 0
+    srt = sorted((s for s in valid if s.get("created") and s.get("closed")), key=lambda s: (s["pool"], s["created"]))
+    for a, b in zip(srt, srt[1:]):
+        if a["pool"] == b["pool"] and 0 <= b["created"] - a["closed"] <= 1800:
+            chains += 1
+    out["manual_rebalances"] = chains
+
+    # exit side breakdown
+    sides = defaultdict(list)
+    for s in sims:
+        sides[s["exit_side"]].append(s["pnl_pct"])
+    out["exit_sides"] = {kk: {"n": len(v), "avg_pnl_pct": mean(v)} for kk, v in sides.items()}
+
+    out["insights"] = insights(out, sims, g_hold, cfg)
+    return out
+
+
+def insights(p: dict, sims: list[dict], hold: list[float], cfg: Config) -> list[str]:
+    msgs = []
+    a = p["regimes"].get("all", {})
+    if not sims:
+        return ["No closed positions with usable price history yet. Using default parameters."]
+    if p["provisional"]:
+        msgs.append(f"Only {len(sims)} closed positions analysed (need {cfg.min_samples}). "
+                    f"Learned values are blended with defaults.")
+    wa, wb = a.get("width_mult_actual"), a.get("width_best_grid")
+    if wa and wb and a.get("width_changed"):
+        kind = "wider ranges stay in range longer" if wb > wa else "tighter ranges concentrate fees"
+        msgs.append(f"Your ranges were typically {wa:.2f}× volatility; {wb:g}× would have added "
+                    f"{a['width_gain_pp']:+.2f} pts per position ({kind}).")
+    elif wa:
+        msgs.append(f"Your typical range ({wa:.2f}× volatility) was not clearly beaten by any other width: keeping it.")
+    if a.get("exit_gain_pp") and a.get("exit_policy") != HOLD_KEY:
+        pol = _parse_policy_key(a["exit_policy"])
+        parts = []
+        if pol["oor"] is not None:
+            parts.append(f"leaving after {pol['oor']:g}h out of range")
+        if pol["sl"] is not None:
+            parts.append(f"a {pol['sl'] * 100:g}% stop")
+        msgs.append(f"An exit rule ({' and '.join(parts)}) would have added {a['exit_gain_pp']:+.2f} pts per position.")
+    elif a.get("exit_policy") == HOLD_KEY and sims:
+        msgs.append("No stop/exit rule clearly beat what you actually did; a safety stop is still applied.")
+    if a.get("oor_action"):
+        msgs.append(f"When out of range, the best historical response was: {a['oor_action'].upper()} "
+                    f"({', '.join(f'{k} {v:+.2f}%' for k, v in a.get('oor_options_pct', {}).items())}).")
+    below = p.get("exit_sides", {}).get("below")
+    if below and below["n"] >= 2 and (below["avg_pnl_pct"] or 0) < 0:
+        msgs.append(f"{below['n']} positions ended below range (token dumped) with avg {below['avg_pnl_pct']:+.1f}%: "
+                    f"this is where most losses come from.")
+    rsi = p.get("entry", {}).get("rsi", {})
+    for b, st in rsi.items():
+        if st["n"] >= 3 and (st["avg_pnl_pct"] or 0) < -2:
+            msgs.append(f"Entries with RSI {b} averaged {st['avg_pnl_pct']:+.1f}% ({st['n']} positions): avoid them.")
+    cal = p.get("calibration", {})
+    if cal.get("median_abs_err_pp") is not None:
+        msgs.append(f"Model check: replaying {cal['n']} positions reproduces their actual PnL (in quote token) "
+                    f"within {cal['median_abs_err_pp']:.1f} pts (median).")
+    return msgs
+
+
+def regime_params(params: dict | None, regime: str, cfg: Config) -> dict:
+    """Parameters for a regime with defaults for anything not learned yet."""
+    d = {
+        "width_mult": cfg.default_width_mult, "oor_action": None, "oor_hours": cfg.default_oor_exit_hours,
+        "stop_loss_pct": cfg.default_stop_loss_pct, "hold_hours": cfg.default_hold_hours,
+        "win_rate": None, "kelly": None, "n": 0, "learned": False,
+    }
+    if not params:
+        return d
+    reg = params.get("regimes", {})
+    src = reg.get(regime) if reg.get(regime, {}).get("n", 0) >= 3 else reg.get("all")
+    if not src or not src.get("n_sim"):
+        return d
+    w = min(1.0, src["n_sim"] / max(cfg.min_samples, 1))  # trust grows with samples
+
+    def mix(learned, default):
+        if learned is None:
+            return default
+        return w * learned + (1 - w) * default
+
+    d["width_mult"] = mix(src.get("width_mult"), cfg.default_width_mult)
+    d["oor_action"] = src.get("oor_action")
+    d["oor_hours"] = mix(src.get("oor_hours"), cfg.default_oor_exit_hours) if src.get("oor_hours") else cfg.default_oor_exit_hours
+    sl = src.get("stop_loss_pct")
+    d["stop_loss_pct"] = mix(sl, cfg.default_stop_loss_pct) if sl is not None else cfg.default_stop_loss_pct * 1.5
+    d["hold_hours"] = mix(src.get("hold_hours"), cfg.default_hold_hours)
+    d["win_rate"] = src.get("win_rate")
+    d["kelly"] = src.get("kelly")
+    d["n"] = src.get("n_sim", 0)
+    d["learned"] = True
+    return d

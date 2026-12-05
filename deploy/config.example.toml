@@ -1,0 +1,47 @@
+# DLMM Advisor configuration (no secrets here: wallet + tokens go in /etc/dlmm-advisor/env)
+
+[general]
+db_path = "/var/lib/dlmm-advisor/advisor.db"
+poll_minutes = 5            # how often open positions are checked
+log_level = "INFO"
+
+[market]
+timeframe = "15m"           # indicator timeframe: 1m 5m 15m 30m 1h 4h 1d
+candles = 300               # candles used for indicators (max 1000)
+price_source = "jup"        # live candles: "jup" (Jupiter charts) or "meteora" (pool OHLCV); auto-fallback
+history_price_source = "meteora"  # learning replays: Meteora pool OHLCV (keeps Jupiter calls minimal)
+jup_base = "https://api.jup.ag/_datapi/v2/charts"
+meteora_base = "https://dlmm.datapi.meteora.ag"
+# The server IP is shared with zenobot_alerts. These budgets keep the advisor far below
+# the APIs' limits so it can never get the IP rate-limited and starve the alert bot.
+jup_rpm = 6                 # Jupiter calls per minute (hard max 12; zenobot uses up to 20/min of charts)
+jup_penalty_minutes = 15    # after ANY 429 from Jupiter, stop calling it for this long (Meteora is used instead)
+meteora_rpm = 60            # Meteora calls per minute (zenobot uses up to 300/min; Meteora allows far more)
+
+[strategy]
+bankroll_usd = 0            # 0 = use the total value of your open positions
+max_position_pct = 25       # sizing caps (% of bankroll per position)
+min_position_pct = 2
+kelly_fraction = 0.25       # fraction of Kelly used for sizing
+# Defaults used until enough closed positions are learned (then blended toward learned values)
+default_width_mult = 2.0    # range half-width in volatility units over the expected holding time
+default_oor_exit_hours = 4
+default_stop_loss_pct = 10
+default_hold_hours = 24
+rebalance_cost_pct = 0.4    # swap fee + slippage + tx cost of a withdraw/re-add, % of position
+edge_warning_pct = 15       # warn when price is in the last X% of the range
+max_bins_per_position = 69  # set to the bin limit you use per position
+min_pool_fee_tvl_24h_pct = 0.5
+crash_1h_pct = 20           # -X% in 1h = urgent exit alert
+risk_aversion = 0.25        # penalty on downside deviation when choosing rules
+learn_days_back = 180       # history window (max 365)
+min_samples = 8             # closed positions before learned rules get full weight
+shrinkage_k = 5
+
+[telegram]
+# The advisor's OWN bot (separate chat from zenobot). Token + chat id live in /etc/dlmm-advisor/env.
+enabled = true
+commands = true             # /status /plan /learn /params /help (only your chat id is answered)
+digest_hour = 9
+timezone = "Europe/Rome"
+repeat_urgent_hours = 2     # repeat EXIT/REBALANCE alerts while they stay active

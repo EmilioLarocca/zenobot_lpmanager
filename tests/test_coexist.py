@@ -1,0 +1,135 @@
+"""Guarantees that the advisor can share the server, IP and Telegram token with zenobot_alerts."""
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from dlmm_advisor.config import Config, validate
+from dlmm_advisor.net import Http, RateLimited
+from dlmm_advisor.notify import Telegram
+from dlmm_advisor.sources import Jupiter, Meteora, PriceFeed
+from fake_world import POOL_A, POOL_B, WALLET, FakeHttp, World
+
+
+class Resp:
+    def __init__(self, code, data=None, headers=None):
+        self.status_code, self._d, self.headers, self.text = code, data or {}, headers or {}, ""
+
+    def json(self):
+        return self._d
+
+
+class TestOwnTelegramBot(unittest.TestCase):
+    def test_conflict_409_turns_commands_off(self):
+        from dlmm_advisor.net import ApiError
+        from dlmm_advisor.notify import TokenConflict
+        http = mock.Mock()
+        http.get.side_effect = ApiError("api.telegram.org HTTP 409: Conflict: terminated by other getUpdates request")
+        with self.assertRaises(TokenConflict):
+            Telegram(http, "1:tok", "42").updates(None)
+
+    def test_only_owner_is_answered(self):
+        t = Telegram(mock.Mock(), "1:tok", "42")
+        self.assertTrue(t.is_owner({"message": {"chat": {"id": 42}}}))
+        self.assertFalse(t.is_owner({"message": {"chat": {"id": 99}}}))
+
+    def test_commands(self):
+        from dlmm_advisor.app import App
+        w = World()
+        cfg = Config(wallets=[WALLET], db_path=os.path.join(tempfile.mkdtemp(), "t.db"), telegram_enabled=True,
+                     telegram_bot_token="1:x", telegram_chat_id="42")
+        validate(cfg)
+        app = App(cfg, http=FakeHttp(w))
+        for cmd in ("/help", "/learn", "/params", "/status", f"/plan {POOL_A} 500", "/plan", "/nope"):
+            n = len(getattr(w, "sent", []))
+            app.handle_command(cmd)
+            self.assertGreater(len(w.sent), n, cmd)
+            for m in w.sent[n:]:
+                self.assertNotIn(WALLET, m["text"])
+                self.assertEqual(m["chat_id"], "42")
+
+    def test_messages_go_only_to_owner(self):
+        sent = []
+        http = mock.Mock()
+        http.post.side_effect = lambda url, body, **kw: sent.append((url, body))
+        Telegram(http, "1:tok", "42").send("hello")
+        url, body = sent[0]
+        self.assertTrue(url.endswith("/sendMessage"))
+        self.assertEqual(body["chat_id"], "42")
+        self.assertNotIn("reply_markup", body)
+
+
+class TestRateLimits(unittest.TestCase):
+    def test_429_is_not_retried_and_pauses_host(self):
+        h = Http({"api.jup.ag"}, rpm={"api.jup.ag": 600}, penalty_s={"api.jup.ag": 900})
+        h.s.request = mock.Mock(return_value=Resp(429))
+        with self.assertRaises(RateLimited):
+            h.get("https://api.jup.ag/x")
+        self.assertEqual(h.s.request.call_count, 1)          # no retry storm
+        with self.assertRaises(RateLimited):
+            h.get("https://api.jup.ag/y")
+        self.assertEqual(h.s.request.call_count, 1)          # paused: no network call at all
+        self.assertGreater(h.blocked_for("api.jup.ag"), 800)
+
+    def test_budget_spacing(self):
+        h = Http({"api.jup.ag"}, rpm={"api.jup.ag": 600})    # 1 call / 0.1 s
+        h.s.request = mock.Mock(return_value=Resp(200, {"ok": 1}))
+        t = time.monotonic()
+        for _ in range(4):
+            h.get("https://api.jup.ag/x")
+        self.assertGreaterEqual(time.monotonic() - t, 0.29)
+
+    def test_jupiter_budget_hard_cap(self):
+        c = Config(jup_rpm=500)
+        validate(c)
+        self.assertLessEqual(c.jup_rpm, 12)
+
+    def test_falls_back_to_meteora_when_jupiter_paused(self):
+        w = World()
+        fh = FakeHttp(w)
+        jup = Jupiter(fh, "https://api.jup.ag/_datapi/v2/charts")
+        jup.candles = mock.Mock(side_effect=RateLimited("api.jup.ag HTTP 429"))
+        met = Meteora(fh, "https://dlmm.datapi.meteora.ag")
+        feed = PriceFeed(jup, met)
+        cs, src = feed.candles(met.pool(POOL_A), "15m", 100)
+        self.assertEqual(src, "meteora")
+        self.assertGreater(len(cs), 50)
+
+    def test_jupiter_usage_is_small(self):
+        w = World()
+        fh = FakeHttp(w)
+        jup = Jupiter(fh, "https://api.jup.ag/_datapi/v2/charts")
+        met = Meteora(fh, "https://dlmm.datapi.meteora.ag")
+        feed = PriceFeed(jup, met)
+        n0 = sum("jup.ag" in u for u in fh.calls)
+        cs, src = feed.candles(met.pool(POOL_A), "15m", 300)   # SOL pair: one call (quote=native)
+        self.assertEqual(src, "jupiter")
+        self.assertEqual(sum("jup.ag" in u for u in fh.calls) - n0, 1)
+        cs, src = feed.candles(met.pool(POOL_B), "15m", 300, end=int(time.time()) - 30 * 86400)
+        self.assertEqual(src, "meteora")                       # history never uses Jupiter first
+
+
+class TestWholeRunJupiterBudget(unittest.TestCase):
+    def test_learning_plus_report_jupiter_calls(self):
+        from dlmm_advisor.app import App
+        w = World()
+        fh = FakeHttp(w)
+        cfg = Config(wallets=[WALLET], db_path=os.path.join(tempfile.mkdtemp(), "t.db"))
+        validate(cfg)
+        app = App(cfg, http=fh)
+        app.learn()
+        jup_learn = sum("jup.ag" in u for u in fh.calls)
+        app.analyze()
+        jup_report = sum("jup.ag" in u for u in fh.calls) - jup_learn
+        print(f"\nJupiter calls: learning {jup_learn}, one live check {jup_report}; "
+              f"Meteora calls total {sum('meteora' in u for u in fh.calls)}")
+        self.assertEqual(jup_learn, 0)
+        self.assertLessEqual(jup_report, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

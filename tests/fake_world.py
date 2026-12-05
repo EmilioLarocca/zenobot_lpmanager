@@ -1,0 +1,200 @@
+"""A deterministic fake Meteora + Jupiter, so the whole pipeline can be tested offline."""
+from __future__ import annotations
+
+import math
+import random
+import re
+import time
+
+from dlmm_advisor.model import Policy, RangeModel, simulate
+from dlmm_advisor.sources import TF_SEC, Candle, resample
+
+SOL = "So11111111111111111111111111111111111111112"
+USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+TOKA = "TokA1111111111111111111111111111111111111111"
+TOKB = "TokB1111111111111111111111111111111111111111"
+POOL_A = "PoolA111111111111111111111111111111111111111"
+POOL_B = "PoolB111111111111111111111111111111111111111"
+WALLET = "Wa11et1111111111111111111111111111111111111"
+
+STEP = 300
+NOW = (int(time.time()) // STEP) * STEP
+START = NOW - 70 * 86400
+
+
+def _path(seed, p0, drift, vol, regime_flip=None):
+    rnd = random.Random(seed)
+    n = (NOW - START) // STEP + 1
+    out, p, anchor = [], p0, p0
+    for i in range(n):
+        # mean reverting around a slowly drifting anchor
+        anchor *= math.exp(drift)
+        p *= math.exp(rnd.gauss(0, vol) + 0.02 * math.log(anchor / p))
+        out.append(p)
+    return out
+
+
+class World:
+    def __init__(self):
+        self.sol = _path(1, 200.0, 0.0, 0.002)
+        self.a_in_sol = _path(2, 0.001, 0.0, 0.006)          # ranging token/SOL
+        self.b_usd = _path(3, 2.0, -0.00025, 0.004)          # downtrending token/USDC
+        self.closed: dict[str, list[dict]] = {POOL_A: [], POOL_B: []}
+        self.open: dict[str, list[dict]] = {POOL_A: [], POOL_B: []}
+        self._make_positions()
+
+    # -- prices -----------------------------------------------------------
+    def idx(self, t):
+        return max(0, min(len(self.sol) - 1, (t - START) // STEP))
+
+    def pool_price(self, pool, t):
+        i = self.idx(t)
+        return self.a_in_sol[i] if pool == POOL_A else self.b_usd[i]
+
+    def usd(self, mint, t):
+        i = self.idx(t)
+        if mint == SOL:
+            return self.sol[i]
+        if mint == TOKA:
+            return self.a_in_sol[i] * self.sol[i]
+        if mint == TOKB:
+            return self.b_usd[i]
+        return 1.0
+
+    def candles5(self, fn, start, end):
+        out = []
+        t = max(START, start // STEP * STEP)
+        while t <= min(end, NOW):
+            o = fn(t - STEP) if t > START else fn(t)
+            c = fn(t)
+            mid = [fn(t - STEP + k * 60) for k in range(1, 5)]
+            out.append(Candle(t, o, max([o, c] + mid), min([o, c] + mid), c, 1000.0))
+            t += STEP
+        return out
+
+    # -- positions ----------------------------------------------------------
+    def _pos(self, pool, created, closed, width, rel, deposit, bin_step, fee_day):
+        p0 = self.pool_price(pool, created)
+        pl = p0 * math.exp(-rel * width)
+        pu = pl * math.exp(width)
+        end = closed or NOW
+        cs = self.candles5(lambda t: self.pool_price(pool, t), created, end)
+        m = RangeModel(pl, pu, bin_step, p_ref=cs[0].c)
+        # fee per in-range hour so that ~fee_day per day in range
+        sim = simulate(cs, 0, len(cs) - 1, m, fee_day / 24, Policy(), STEP / 3600)
+        ret = sim.ret
+        fees = sim.fees * deposit
+        d = {
+            "positionAddress": f"Pos{pool[4]}{created}".ljust(44, "1")[:44],
+            "minPrice": str(pl), "maxPrice": str(pu), "lowerBinId": -10, "upperBinId": 10,
+            "isClosed": closed is not None, "isOutOfRange": not m.in_range(cs[-1].c),
+            "feePerTvl24h": "0.5", "pnlUsd": str(ret * deposit), "pnlPctChange": str(ret * 100),
+            "allTimeDeposits": {"tokenX": {"amount": "1", "usd": str(deposit)}, "tokenY": {"amount": "1", "usd": "0"},
+                                "total": {"usd": str(deposit)}},
+            "allTimeWithdrawals": {"tokenX": {"amount": "0", "usd": "0"}, "tokenY": {"amount": "0", "usd": "0"},
+                                   "total": {"usd": str(deposit * (1 + ret) - fees) if closed else "0"}},
+            "allTimeFees": {"tokenX": {"amount": "0", "usd": "0"}, "tokenY": {"amount": "0", "usd": "0"},
+                            "total": {"usd": str(fees if closed else 0)}},
+            "unrealizedPnl": None if closed else {
+                "balances": deposit * (1 + ret) - fees, "balanceTokenX": {"amount": "0", "usd": "0"},
+                "balanceTokenY": {"amount": "0", "usd": "0"},
+                "unclaimedFeeTokenX": {"amount": "0", "usd": str(fees)},
+                "unclaimedFeeTokenY": {"amount": "0", "usd": "0"},
+                "unclaimedRewardTokenX": {"amount": "0", "usd": "0"},
+                "unclaimedRewardTokenY": {"amount": "0", "usd": "0"}},
+            "createdAt": created, "closedAt": closed, "poolActivePrice": str(cs[-1].c),
+        }
+        (self.closed if closed else self.open)[pool].append(d)
+
+    def _make_positions(self):
+        rnd = random.Random(7)
+        t = START + 3 * 86400
+        while t < NOW - 4 * 86400:
+            pool = POOL_A if rnd.random() < 0.6 else POOL_B
+            dur = rnd.choice([6, 12, 24, 36, 48]) * 3600
+            self._pos(pool, t, t + dur, rnd.choice([0.04, 0.08, 0.15, 0.3]), rnd.choice([0.5, 0.5, 1.0]),
+                      rnd.choice([200, 500, 1000]), 50 if pool == POOL_A else 20, 0.03 if pool == POOL_A else 0.01)
+            t += dur + rnd.choice([1, 3, 12]) * 3600
+        self._pos(POOL_A, NOW - 30 * 3600, None, 0.10, 0.5, 800, 50, 0.03)
+        self._pos(POOL_B, NOW - 40 * 3600, None, 0.04, 0.5, 400, 20, 0.01)
+
+    # -- HTTP routing ----------------------------------------------------------
+    def pool_json(self, pool):
+        if pool == POOL_A:
+            tx = {"address": TOKA, "symbol": "TOKA", "price": self.usd(TOKA, NOW)}
+            ty = {"address": SOL, "symbol": "SOL", "price": self.usd(SOL, NOW)}
+            bs, fees = 50, 3000.0
+        else:
+            tx = {"address": TOKB, "symbol": "TOKB", "price": self.usd(TOKB, NOW)}
+            ty = {"address": USDC, "symbol": "USDC", "price": 1.0}
+            bs, fees = 20, 150.0
+        return {"address": pool, "name": f"{tx['symbol']}-{ty['symbol']}", "token_x": tx, "token_y": ty,
+                "pool_config": {"bin_step": bs, "base_fee_pct": 0.2}, "current_price": self.pool_price(pool, NOW),
+                "tvl": 100000.0, "volume": {"24h": fees * 400}, "fees": {"24h": fees, "1h": fees / 24},
+                "dynamic_fee_pct": 0.25, "is_blacklisted": False}
+
+    def route(self, method, url, params=None, json_body=None):
+        params = params or {}
+        if "api.telegram.org" in url:
+            self.sent = getattr(self, "sent", []) + [json_body]
+            return {"ok": True, "result": {"username": "testbot"}}
+        m = re.search(r"/v2/charts/([A-Za-z0-9]+)$", url)
+        if m:
+            mint = m.group(1)
+            tf = {v: k for k, v in {"1m": "1_MINUTE", "5m": "5_MINUTE", "15m": "15_MINUTE", "30m": "30_MINUTE",
+                                    "1h": "1_HOUR", "4h": "4_HOUR", "1d": "1_DAY"}.items()}[params["interval"]]
+            to = int(params["to"]) // 1000
+            n = int(params["candles"])
+            step = TF_SEC[tf]
+            start = to - n * step
+            if params.get("quote") == "native":
+                fn = lambda t: self.usd(mint, t) / self.usd(SOL, t)
+            else:
+                fn = lambda t: self.usd(mint, t)
+            cs = resample(self.candles5(fn, start, to), step)
+            cs = [c for c in cs if c.t + step <= to + step][-n:]
+            return {"candles": [{"time": c.t, "open": c.o, "high": c.h, "low": c.l, "close": c.c, "volume": c.v}
+                                for c in cs]}
+        path = url.split("meteora.ag", 1)[1]
+        if path == "/portfolio/open":
+            pools = [{"poolAddress": p, "listPositions": [x["positionAddress"] for x in v]}
+                     for p, v in self.open.items() if v]
+            return {"pools": pools, "hasNext": False}
+        if path == "/portfolio":
+            pools = [{"poolAddress": p, "tokenX": "T", "tokenY": "Y", "binStep": "50"}
+                     for p, v in self.closed.items() if v]
+            return {"pools": pools, "hasNext": False}
+        m = re.match(r"/positions/(\w+)/pnl", path)
+        if m:
+            pool = m.group(1)
+            st = params.get("status", "all")
+            rows = (self.open[pool] if st in ("open", "all") else []) + (self.closed[pool] if st in ("closed", "all") else [])
+            return {"positions": rows, "hasNext": False}
+        m = re.match(r"/pools/(\w+)/ohlcv", path)
+        if m:
+            pool = m.group(1)
+            cs = self.candles5(lambda t: self.pool_price(pool, t), int(params["start_time"]), int(params["end_time"]))
+            step = {"5m": 300, "30m": 1800, "1h": 3600, "4h": 14400, "24h": 86400}[params["timeframe"]]
+            cs = resample(cs, step)
+            return {"data": [{"timestamp": c.t, "timestamp_str": "", "open": c.o, "high": c.h, "low": c.l,
+                              "close": c.c, "volume": c.v} for c in cs]}
+        m = re.match(r"/pools/(\w+)$", path)
+        if m:
+            return self.pool_json(m.group(1))
+        if path == "/pools":
+            return {"data": [self.pool_json(POOL_A)]}
+        raise AssertionError(f"unrouted {url}")
+
+
+class FakeHttp:
+    def __init__(self, world: World):
+        self.w = world
+        self.calls = []
+
+    def get(self, url, params=None, ttl=0, **kw):
+        self.calls.append(url)
+        return self.w.route("GET", url, params)
+
+    def post(self, url, json_body, **kw):
+        self.calls.append(url)
+        return self.w.route("POST", url, None, json_body)

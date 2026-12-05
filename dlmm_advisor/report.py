@@ -1,0 +1,89 @@
+"""Formatting for console and Telegram (HTML)."""
+from __future__ import annotations
+
+from .advisor import URGENCY, Advice, describe
+from .util import esc, fmt_hours, fmt_pct, fmt_price, mask
+
+ICON = {"EXIT": "🔴", "REBALANCE": "🟠", "RESHAPE": "🟡", "WATCH": "🟡", "TAKE_PROFIT": "🟢", "HOLD": "⚪",
+        "CHECK": "⚪", "ENTER": "🟢", "ENTER_SMALL": "🟡", "WAIT": "🔴"}
+
+
+def _b(s: str, html: bool) -> str:
+    return f"<b>{esc(s)}</b>" if html else s
+
+
+def advice_text(a: Advice, html: bool = False) -> str:
+    e = esc if html else str
+    head = f"{ICON.get(a.action, '')} {a.action} · {a.pool_name}"
+    if a.position != "(new)":
+        head += f" · pos {mask(a.position)}"
+    lines = [_b(head, html) + (f"  [{URGENCY[a.urgency]}]" if a.urgency else "")]
+    lines += [e(x) for x in describe(a)]
+    for r in a.reasons:
+        lines.append("→ " + e(r))
+    for n in a.notes:
+        lines.append("• " + e(n))
+    if a.rec and a.action not in ("EXIT", "WAIT"):
+        r = a.rec
+        lines.append(_b("Suggested range", html) + e(
+            f": {fmt_price(r['lower'])} – {fmt_price(r['upper'])} (width {r['width_pct']:.1f}%, {r['bins']} bins, "
+            f"{r['width_mult']:.2f}× vol over ~{fmt_hours(r['hold_hours'])})"))
+        lines.append(e(f"Shape: {r['shape']}"))
+        if r.get("bins_note"):
+            lines.append("• " + e(r["bins_note"]))
+    m = a.metrics
+    if m.get("learned") is not None:
+        src = f"learned from {m.get('samples', 0)} closed positions" if m.get("learned") else "defaults (still learning)"
+        lines.append(e(f"Rules: {src}; prices via {m.get('price_src', '?')}"))
+    return "\n".join(lines)
+
+
+def digest_text(advices: list[Advice], params: dict | None, html: bool = False) -> str:
+    e = esc if html else str
+    lines = [_b("DLMM daily digest", html)]
+    if not advices:
+        lines.append("No open positions.")
+    tot_val = sum(a.metrics.get("balance_usd", 0) for a in advices)
+    tot_pnl = sum(a.metrics.get("pnl_usd", 0) for a in advices)
+    tot_fee = sum(a.metrics.get("unclaimed_fee_usd", 0) for a in advices)
+    if advices:
+        lines.append(e(f"{len(advices)} positions · value ${tot_val:,.2f} · PnL ${tot_pnl:,.2f} · unclaimed ${tot_fee:,.2f}"))
+        for a in sorted(advices, key=lambda x: -x.urgency):
+            m = a.metrics
+            lines.append(e(f"{ICON.get(a.action, '')} {a.action:<11} {a.pool_name} {fmt_pct(m.get('pnl_pct'))} "
+                           f"{'in' if m.get('in_range') else 'OUT'} range"))
+    if params:
+        lines.append("")
+        lines.append(_b("What your history says", html))
+        for s in params.get("insights", [])[:6]:
+            lines.append("• " + e(s))
+    return "\n".join(lines)
+
+
+def params_text(p: dict | None, html: bool = False) -> str:
+    e = esc if html else str
+    if not p:
+        return "No learned parameters yet. Run `learn` first."
+    lines = [_b(f"Learned from {p['n_sim']} replayed / {p['n']} closed positions", html)
+             + (" (provisional)" if p.get("provisional") else "")]
+    for name, r in p.get("regimes", {}).items():
+        if not r.get("n"):
+            continue
+        sl = r.get("stop_loss_pct")
+        lines.append(e(
+            f"[{name}] n={r['n']} win {r['win_rate'] * 100:.0f}% avg {fmt_pct(r.get('avg_pnl_pct'))} "
+            f"PnL ${r.get('total_pnl_usd', 0):,.0f} | width {r.get('width_mult', 0):.2f}× vol "
+            f"(you: {r.get('width_mult_actual') or 0:.2f}×) | stop {('-%.0f%%' % sl) if sl else 'none'} | "
+            f"out-of-range → {r.get('oor_action', '?')}"
+            f"{(' after ' + fmt_hours(r['oor_hours'])) if r.get('oor_hours') else ' (wait for return)'}"
+            f" | typical hold {fmt_hours(r.get('hold_hours'))}"))
+    pools = p.get("pools", {})
+    if pools.get("best"):
+        lines.append(e("Best pools: " + ", ".join(f"{n} ${v:,.0f} ({c})" for n, v, c, _ in pools["best"])))
+        lines.append(e("Worst pools: " + ", ".join(f"{n} ${v:,.0f} ({c})" for n, v, c, _ in pools["worst"])))
+    if p.get("manual_rebalances"):
+        lines.append(e(f"Detected {p['manual_rebalances']} manual rebalances (close + reopen within 30 min)."))
+    lines.append("")
+    for s in p.get("insights", []):
+        lines.append("• " + e(s))
+    return "\n".join(lines)

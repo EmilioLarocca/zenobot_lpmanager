@@ -1,0 +1,60 @@
+[Unit]
+Description=DLMM Advisor (read-only Meteora position analysis)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dlmmadv
+Group=dlmmadv
+EnvironmentFile=/etc/dlmm-advisor/env
+Environment=DLMM_CONFIG=/etc/dlmm-advisor/config.toml
+Environment=PYTHONPATH=/opt/dlmm-advisor
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=/var/lib/dlmm-advisor
+# refuses to start if the Telegram token is zenobot's (runs as root, outside the sandbox)
+ExecStartPre=+/opt/dlmm-advisor/check-token.sh
+ExecStart=/opt/dlmm-advisor/venv/bin/python -m dlmm_advisor run
+Restart=always
+RestartSec=30
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+# --- always yield to zenobot_alerts (Docker) on this server ---
+Nice=10
+CPUWeight=20
+IOWeight=20
+CPUQuota=25%
+MemoryHigh=200M
+MemoryMax=250M
+IOSchedulingClass=idle
+
+# --- sandbox: the process can only write its own data dir and only make outbound connections ---
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/dlmm-advisor
+InaccessiblePaths=-/opt/zenobot_alerts -/var/lib/docker -/run/docker.sock
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
