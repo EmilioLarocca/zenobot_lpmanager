@@ -96,6 +96,7 @@ class Advisor:
         self.met = met
         self.feed = feed
         self.store = store
+        self.last_open: list[dict] = []
 
     def _snap(self, pool: PoolInfo) -> tuple[Snapshot, list[Candle], str]:
         cs, src = self.feed.candles(pool, self.cfg.timeframe, self.cfg.candles)
@@ -119,6 +120,12 @@ class Advisor:
 
     def analyze_wallet(self, wallet: str, params: dict | None) -> list[Advice]:
         rows = self.open_positions(wallet)
+        # what is open now (used to recognise range extensions of positions that just closed)
+        self.last_open = [{"address": p.address, "pool": pool.address, "created": p.created, "bin_step": pool.bin_step,
+                           "min_price": p.min_price, "max_price": p.max_price,
+                           "lower_bin": p.lower_bin if (p.raw or {}).get("lowerBinId") is not None else None,
+                           "upper_bin": p.upper_bin if (p.raw or {}).get("upperBinId") is not None else None}
+                          for pool, p, _ in rows]
         total = sum(p.balance_usd for _, p, _ in rows)
         bankroll = self.cfg.bankroll_usd or total
         snaps: dict[str, tuple[Snapshot, list[Candle], str]] = {}

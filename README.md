@@ -10,6 +10,10 @@ Positions held for up to `scalp_max_minutes` (30 by default) are recognised auto
 - No price replay is needed. Meteora's records give fees, P&L and timing, and one request of 5-minute candles per scalp gives the entry context.
 - The same check (one cheap call every 5 minutes) also reports regular positions shortly after they close, with what an exit rule or a different width would have changed.
 
+## Range extensions (chasing the price)
+
+When price runs above your range, you may close and reopen in the same pool with the **same bottom** and a **higher top**. The advisor recognises this: same pool, reopened within `chain_gap_minutes` (10 by default), same lower bin (or the same price within 1.5 bins), higher upper edge. The mirror case (same top, lower bottom) is recognised too. Each step is **not** counted as a scalp or a separate position. The whole chain counts as one trade, with combined P&L, fees and holding time, in every statistic and learned rule. You get a short "🔁 Range extended" card instead of a trade report, and the final close reports the combined result. Cards wait about 3 minutes after a close, so the reopen can be seen first.
+
 ## Security model
 
 | Risk | How it's handled |

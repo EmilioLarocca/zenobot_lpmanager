@@ -178,7 +178,8 @@ def scalp_card(s: dict, sp: dict | None) -> str:
     """Telegram card sent shortly after a scalp closes."""
     secs = s.get("seconds", 0)
     held = f"{secs:.0f}s" if secs < 120 else fmt_hours(secs / 3600)
-    lines = [f"⚡ <b>Scalp closed</b> · {esc(s.get('pool_name', ''))} · {mask(s['address'])}",
+    chained = f" ({s['chain_len'] - 1} range extensions, combined)" if s.get("chained") else ""
+    lines = [f"⚡ <b>Scalp closed</b>{esc(chained)} · {esc(s.get('pool_name', ''))} · {mask(s['address'])}",
              esc(f"Held {held} · {s.get('bins') or '?'} bins · size ${s.get('deposits_usd', 0):,.0f}"),
              esc(f"Fees {s['fee_pct']:+.2f}% · price {s['price_pct']:+.2f}% · net {s['pnl_pct']:+.2f}% "
                  f"(${s.get('pnl_usd', 0):,.2f})")]

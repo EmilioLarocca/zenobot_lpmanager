@@ -101,7 +101,8 @@ def closed_card(s: dict, params: dict | None) -> str:
     """Card sent shortly after any position closes."""
     if s.get("kind") == "scalp":
         return scalp_card(s, (params or {}).get("scalps"))
-    lines = [f"✅ <b>Position closed</b> · {esc(s.get('pool_name', ''))} · {mask(s['address'])}",
+    chained = f" ({s['chain_len'] - 1} range extension{'s' if s['chain_len'] > 2 else ''}, combined)" if s.get("chained") else ""
+    lines = [f"✅ <b>Position closed</b>{esc(chained)} · {esc(s.get('pool_name', ''))} · {mask(s['address'])}",
              esc(f"Held {fmt_hours(s.get('hours'))} · PnL {fmt_pct(s.get('pnl_pct'), 2)} (${s.get('pnl_usd', 0):,.2f}) · "
                  f"fees ${s.get('fees_usd', 0):,.2f}")]
     if s.get("exit_side"):
@@ -131,3 +132,15 @@ def closed_card(s: dict, params: dict | None) -> str:
     if s.get("skip"):
         lines.append(esc(f"(Not replayed: {s['skip']})"))
     return "\n".join(lines)
+
+
+def extension_card(s: dict, nxt: dict, direction: str) -> str:
+    """A close that was only a step of a range extension: one short line, not a trade report."""
+    mins = ((s.get("closed") or 0) - (s.get("created") or 0)) / 60
+    kept = "bottom" if direction == "up" else "top"
+    new = (f"{fmt_price(nxt.get('min_price'))} – {fmt_price(nxt.get('max_price'))}" if nxt.get("min_price") else "the new range")
+    return "\n".join([
+        f"🔁 <b>Range extended {'up' if direction == 'up' else 'down'}</b> · {esc(s.get('pool_name', ''))}",
+        esc(f"{fmt_price(s.get('min_price'))} – {fmt_price(s.get('max_price'))} → {new} (same {kept}), after {mins:.0f} min. "
+            f"Counted as one trade with the new position, not as a scalp or a separate position."),
+    ])

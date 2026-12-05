@@ -24,6 +24,7 @@ from .model import Policy, RangeModel, bins_for, range_from_width, simulate
 from .net import ApiError
 from .sources import (SOL_MINT, STABLE_MINTS, TF_SEC, Candle, Meteora, PoolInfo, Position, PriceFeed,
                       pick_history_tf)
+from . import chains as range_ext
 from .scalps import aggregate_scalps, build_scalp_sample, context_window, is_scalp
 from .store import Store
 from .util import clamp, mean, median, now, stdev, to_float
@@ -254,6 +255,8 @@ class Learner:
             "min_price": pos.min_price, "max_price": pos.max_price, "deposits_usd": pos.deposits_usd,
             "withdrawals_usd": pos.withdrawals_usd, "fees_usd": pos.fees_total_usd, "pnl_usd": pos.pnl_usd,
             "pnl_pct": pos.pnl_pct, "pnl_sol_pct": pos.pnl_sol_pct,
+            "lower_bin": pos.lower_bin if (pos.raw or {}).get("lowerBinId") is not None else None,
+            "upper_bin": pos.upper_bin if (pos.raw or {}).get("upperBinId") is not None else None,
         }
         # PnL measured in the pool's quote token (what the model simulates)
         if pool.mint_y in STABLE_MINTS:
@@ -437,9 +440,11 @@ def bbpos_bucket(v):
     return _bucket(v, [0.2, 0.8], ["low band", "mid band", "high band"])
 
 
-def aggregate(samples: list[dict], cfg: Config) -> dict:
+def aggregate(samples: list[dict], cfg: Config, open_meta: list[dict] | None = None) -> dict:
     lam, k = cfg.risk_aversion, cfg.shrinkage_k
     usable = [s for s in samples if not s.get("skip") and s.get("deposits_usd", 0) > 0]
+    # range extensions (close + reopen keeping one edge) are steps of one trade, not trades of their own
+    usable, chain_info = range_ext.apply(usable, open_meta or [], cfg.chain_gap_minutes, cfg.scalp_max_minutes)
     scalps = [s for s in usable if s.get("kind") == "scalp"]
     valid = [s for s in usable if s.get("kind") != "scalp"]      # regular positions: scalps have their own rules
     sims = [s for s in valid if s.get("sim")]
@@ -551,6 +556,11 @@ def aggregate(samples: list[dict], cfg: Config) -> dict:
 
     out["insights"] = insights(out, sims, g_hold, cfg)
     out["scalps"] = aggregate_scalps(scalps)
+    out["range_extensions"] = chain_info
+    if chain_info["links"]:
+        out["insights"].append(f"{chain_info['links']} range extensions (closed and reopened with the same "
+                               f"bottom or top) were merged into {chain_info['chains']} trades and not counted "
+                               f"as separate positions or scalps.")
     return out
 
 

@@ -51,9 +51,9 @@ class TestScalps(unittest.TestCase):
         w = World()
         app = make(w)
         app.learn()
-        app._started = NOW - 60
+        app._started = NOW - 1000
         n = len(getattr(w, "sent", []))
-        w.add_scalp(POOL_A, NOW - 120, 45, random.Random(3))
+        w.add_scalp(POOL_A, NOW - 400, 45, random.Random(3))
         app._check_recent_closes()
         texts = [m["text"] for m in w.sent[n:]]
         self.assertEqual(len(texts), 1)
@@ -87,3 +87,51 @@ class TestScalps(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRangeExtensions(unittest.TestCase):
+    def test_extends(self):
+        from dlmm_advisor.chains import extends
+        a = {"lower_bin": -8, "upper_bin": 8, "min_price": 0.96, "max_price": 1.04, "bin_step": 50}
+        self.assertEqual(extends(a, {**a, "upper_bin": 20, "max_price": 1.10}), "up")
+        self.assertEqual(extends(a, {**a, "lower_bin": -20, "min_price": 0.90}), "down")
+        self.assertIsNone(extends(a, {**a, "lower_bin": 0, "upper_bin": 20, "min_price": 1.0, "max_price": 1.1}))
+        p = {"lower_bin": None, "upper_bin": None, "min_price": 0.96, "max_price": 1.04, "bin_step": 50}
+        self.assertEqual(extends(p, {**p, "min_price": 0.9601, "max_price": 1.12}), "up")   # by price, no bin ids
+
+    def _chain_world(self):
+        w = World()
+        rs = random.Random(5)
+        t0 = NOW - 3 * 86400
+        a = w.add_scalp(POOL_A, t0, 240, rs)                    # 4-minute step: price ran above the range
+        b = w.add_scalp(POOL_A, t0 + 300, 600, rs)              # reopened 1 min later, same bottom, higher top
+        b.update({"minPrice": a["minPrice"], "maxPrice": str(float(a["maxPrice"]) * 1.08),
+                  "lowerBinId": -8, "upperBinId": 24, "closedAt": t0 + 300 + 6 * 3600})   # then held 6h
+        return w, a, b
+
+    def test_learning_merges_extension(self):
+        w, a, b = self._chain_world()
+        app = make(w)
+        p = app.learn()
+        self.assertEqual(p["range_extensions"], {"links": 1, "chains": 1})
+        scalps = sum(1 for v in w.closed.values() for d in v if d["positionAddress"].startswith("Scl"))
+        self.assertEqual(p["scalps"]["n"], scalps - 2)          # neither the step nor the 6h trade is a scalp
+        self.assertTrue(any("range extensions" in x for x in p["insights"]))
+
+    def test_card_says_extension_not_scalp(self):
+        w = World()
+        app = make(w)
+        app.learn()
+        app._started = NOW - 3000
+        rs = random.Random(9)
+        a = w.add_scalp(POOL_A, NOW - 1200, 180, rs)
+        app.store.set("open_meta", [{"address": "NewPos1111111111111111111111111111111111111", "pool": POOL_A,
+                                     "created": NOW - 1200 + 240, "bin_step": 50, "min_price": float(a["minPrice"]),
+                                     "max_price": float(a["maxPrice"]) * 1.1, "lower_bin": -8, "upper_bin": 26}])
+        n = len(getattr(w, "sent", []))
+        app._check_recent_closes()
+        texts = [m["text"] for m in w.sent[n:]]
+        self.assertEqual(len(texts), 1)
+        self.assertIn("Range extended up", texts[0])
+        self.assertNotIn("Scalp closed", texts[0])
+        print("\n" + texts[0])

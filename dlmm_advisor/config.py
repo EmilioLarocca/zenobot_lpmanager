@@ -56,6 +56,7 @@ class Config:
     risk_aversion: float = 0.25
     learn_days_back: int = 180
     scalp_max_minutes: float = 30.0   # positions held up to this long are analysed as scalps
+    chain_gap_minutes: float = 10.0   # reopened within this time with one edge kept = same trade extended
     min_samples: int = 8
     shrinkage_k: float = 5.0
     # telegram

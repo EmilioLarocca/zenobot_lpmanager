@@ -13,7 +13,8 @@ from .config import Config
 from .learner import Learner, aggregate
 from .net import BROWSER_UA, ApiError, Http
 from .notify import Telegram, TokenConflict
-from .report import advice_text, closed_card, digest_text, params_text
+from . import chains as range_ext
+from .report import advice_text, closed_card, digest_text, extension_card, params_text
 from .scalps import scalps_text
 from .sources import Jupiter, Meteora, PriceFeed
 from .store import Store
@@ -110,7 +111,7 @@ class App:
                 added += len(self.learner.collect(w))
             self.learner.progress.update(phase="computing the rules from all analysed positions")
             since = now() - self.cfg.learn_days_back * 86400
-            params = aggregate(self.store.samples(since), self.cfg)
+            params = aggregate(self.store.samples(since), self.cfg, self.store.get("open_meta", []))
             params["new_samples"] = added
             self.store.save_params(params)
             log.info("learning done: %d new closed positions, %d usable", added, params["n_sim"])
@@ -120,9 +121,11 @@ class App:
 
     def analyze(self) -> list[Advice]:
         params = self.store.latest_params()
-        out = []
+        out, meta = [], []
         for w in self.cfg.wallets:
             out += self.advisor.analyze_wallet(w, params)
+            meta += self.advisor.last_open
+        self.store.set("open_meta", meta)
         return out
 
     def notify(self, text: str) -> None:
@@ -141,16 +144,20 @@ class App:
             self._maybe_alert(a)
         new = open_now - before
         self.store.set("open_positions", sorted(open_now))
+        self._check_recent_closes()            # first, so a just-closed position is known
         if before and new:
+            ext = self._extension_targets()
             for a in advices:
-                if a.position in new:
+                if a.position in new and a.position not in ext:   # extensions get their own card
                     self.notify("🆕 <b>New position detected</b>\n" + advice_text(a, html=True))
-        self._check_recent_closes()
         return advices
+
+    CARD_DELAY_S = 180   # wait a little: a range extension (reopen with the same edge) may follow the close
 
     def _check_recent_closes(self) -> None:
         """Every check: one cheap call for pools with positions closed in the last day. Anything new is
-        analysed right away (scalps included) and reported with a card."""
+        analysed right away (scalps included) and reported with a card a few minutes later, once it is
+        clear whether it was a real trade or just a step of a range extension."""
         if not self._recent_lock.acquire(blocking=False):
             return
         try:
@@ -158,19 +165,50 @@ class App:
             fresh: list[dict] = []
             for w in self.cfg.wallets:
                 fresh += self.learner.recent_collect(w)
-            if not fresh:
-                return
-            params = aggregate(self.store.samples(now() - self.cfg.learn_days_back * 86400), self.cfg)
-            params["new_samples"] = len(fresh)
-            self.store.save_params(params)
+            open_meta = self.store.get("open_meta", [])
+            if fresh:
+                params = aggregate(self.store.samples(now() - self.cfg.learn_days_back * 86400), self.cfg, open_meta)
+                params["new_samples"] = len(fresh)
+                self.store.save_params(params)
+            pending = self.store.get("pending_cards", [])
             for smp in fresh:
-                if smp.get("skip") or (smp.get("closed") or 0) < self._started - 600:
+                if smp.get("skip") == "error" or (smp.get("closed") or 0) < self._started - 600:
                     continue   # only report what closed while the advisor was running
-                self.notify(closed_card(smp, params))
+                pending.append({"address": smp["address"], "due": max(now(), (smp.get("closed") or 0) + self.CARD_DELAY_S)})
+            due = [p for p in pending if p["due"] <= now()]
+            if due:
+                self._send_cards([p["address"] for p in due], open_meta)
+            self.store.set("pending_cards", [p for p in pending if p["due"] > now()])
         except ApiError as e:
             log.debug("recent closes check: %s", e)
         finally:
             self._recent_lock.release()
+
+    def _extension_targets(self) -> set[str]:
+        """Open positions that continue a just-closed one (range extension)."""
+        recent = [x for x in self.store.samples(now() - 86400) if x.get("created") and x.get("closed")]
+        links = range_ext.find_links(recent, self.store.get("open_meta", []), self.cfg.chain_gap_minutes)
+        return {nxt for nxt, _ in links.values()}
+
+    def _send_cards(self, addresses: list[str], open_meta: list[dict]) -> None:
+        samples = self.store.samples(now() - self.cfg.learn_days_back * 86400)
+        by_addr = {s["address"]: s for s in samples}
+        timed = [s for s in samples if s.get("created") and s.get("closed")]
+        links, combined = range_ext.combine(timed, open_meta, self.cfg.chain_gap_minutes)
+        link_to = range_ext.find_links(timed, open_meta, self.cfg.chain_gap_minutes)
+        nxt_meta = {x["address"]: x for x in timed + list(open_meta)}
+        params = self.store.latest_params()
+        for addr in addresses:
+            smp = by_addr.get(addr)
+            if not smp:
+                continue
+            if addr in links:
+                nxt, direction = link_to[addr]
+                self.notify(extension_card(smp, nxt_meta.get(nxt, {}), direction))
+                continue
+            if addr in combined:
+                smp = {**smp, **combined[addr], "chained": True}
+            self.notify(closed_card(smp, params))
 
     def _maybe_alert(self, a: Advice) -> None:
         last = self.store.last_alert(a.position)
