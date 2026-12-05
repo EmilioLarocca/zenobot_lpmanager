@@ -14,14 +14,14 @@ A read-only analyst for your Meteora DLMM positions. Every few minutes it checks
 | Secrets on disk | `/etc/dlmm-advisor/env` is root-only (600). systemd injects it, and the service user cannot read the file. The database is 600. |
 | Someone else controlling the bot | It answers only your `TELEGRAM_CHAT_ID`. Every other chat is ignored. |
 
-What does see your address: Meteora's API, because that is how it returns your positions. That information is already public on-chain. Jupiter only receives token mints, never your wallet.
+What does see your address: Meteora's API, because that is how it returns your positions. That information is already public on-chain. Nothing else receives your wallet.
 
 Rebalances are **suggested, not executed**. Executing them automatically would need your private key on the server, which is exactly the risk you wanted to avoid.
 
 ## What it does
 
 **Live, every `poll_minutes`, for each open position:**
-- Pulls pool-price candles on your timeframe and computes ATR, RSI, ADX/DI, Bollinger bands, EMA20/50 slope, and 1h and 24h change. Token prices come from Jupiter charts, with the pool's own Meteora OHLCV as a fallback and cross-check.
+- Pulls the pool's own price candles from Meteora on your timeframe. After the first check it downloads only the newest candles. It then computes ATR, RSI, ADX/DI, Bollinger bands, EMA20/50 slope, and 1h and 24h change. Jupiter charts can be switched on with `price_source = "jup"`, but are off by default.
 - Classifies the market as `range`, `trend_up` or `trend_down`.
 - Measures where the price sits in your range, how long it has been out of range, your P&L, your peak P&L, your fees, the pool's fee/TVL and your position size versus your bankroll.
 - Decides on one action:
@@ -52,9 +52,8 @@ Same server, separate everything else: the advisor has **its own Telegram bot an
 | Shared resource | Why there's no conflict |
 |---|---|
 | **Telegram** | A separate bot, created with @BotFather; Telegram bots are free. Each bot has its own token and its own chat, so nothing crosses over. As a safety net, the installer rejects zenobot's token. The service and the CLI also **refuse to start** if the advisor's token belongs to zenobot's bot, even after a token reset. If another program ever reads the same bot's messages, the advisor turns its own commands off instead of fighting over them. |
-| **Server IP and Jupiter limits** | zenobot uses `api.jup.ag` heavily. The advisor is capped at 6 Jupiter calls per minute (hard ceiling 12). It actually uses about 0.4 per minute: one per pool every 5 minutes, because SOL pairs are fetched directly in SOL. Learning uses **Meteora** candles only: zero Jupiter calls. After any 429 it **stops calling Jupiter for 15 minutes** and switches to Meteora. It never retries. |
-| **Different IP for Jupiter** | The advisor calls Jupiter over the server's **IPv6** address. zenobot's Docker container uses IPv4 only, so Jupiter sees two different addresses, each with its own limits. If IPv6 doesn't work, it falls back to IPv4 automatically, with the budget above still applying. `doctor` shows which one is in use. |
-| **Meteora** | At most 60 calls per minute, and typically far fewer. zenobot budgets 300 per minute against a limit of about 30 per second. |
+| **Jupiter (zenobot's busiest API)** | **Never contacted.** Prices come only from Meteora, and with the default settings Jupiter isn't even on the advisor's list of allowed hosts. zenobot's Jupiter limits are untouched. If you ever switch to `price_source = "jup"`, it is capped at 6 calls per minute and pauses for 15 minutes after any 429. |
+| **Meteora load** | About 1 small call per pool every 5 minutes after the first check, roughly 2 per minute for 8 positions. The first learning pass can use up to `meteora_rpm` (120 per minute). Meteora allows about 1,800 per minute, and zenobot budgets 300. |
 | **CPU, RAM, disk I/O** | Runs at low priority with a CPU cap of 25% and a memory cap of 250 MB, so zenobot always wins (`Nice=10`, `CPUWeight=20`, idle I/O). It typically uses about 40 MB of RAM. |
 | **Ports, firewall, Docker** | No ports opened. `ufw`, Docker and Caddy are not touched. It is a plain systemd service on the host. |
 | **Files** | It uses `/opt/dlmm-advisor`, `/etc/dlmm-advisor` and `/var/lib/dlmm-advisor`. The sandbox makes `/opt/zenobot_alerts`, `/var/lib/docker` and the Docker socket **invisible** to it. The installer only *reads* zenobot's `.env`, to check that the advisor's bot is a different one and to suggest your chat id. |
@@ -116,6 +115,6 @@ Your config, secrets and learned data are kept.
 - The value model assumes a **Spot** distribution (equal value per bin). Curve and Bid-Ask positions are approximated. The model check in `params` tells you how far off it is on your own history.
 - Fees in the replay scale with concentration (same capital over fewer bins earns more per bin). That's first-order: it ignores your liquidity becoming a large share of the active bin.
 - Counterfactuals are measured in the pool's quote token (SOL or USDC). USD P&L also moves with SOL's own price.
-- `api.jup.ag/_datapi/v2/charts` is Jupiter's internal chart feed, not a documented API. zenobot uses the same feed. If it changes, the tool falls back to Meteora's pool OHLCV automatically, and `doctor` will show it.
+- Meteora OHLCV returns at most about 72 candles per request. The advisor adapts to that automatically.
 - Learned rules need history. Until you have `min_samples` (8) usable closed positions, defaults are blended in, and the messages say so.
 - Run `python3 -m unittest discover tests` for the offline test suite. It uses a simulated Meteora and Jupiter.

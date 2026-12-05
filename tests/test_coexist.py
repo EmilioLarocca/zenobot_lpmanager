@@ -94,7 +94,7 @@ class TestRateLimits(unittest.TestCase):
         jup = Jupiter(fh, "https://api.jup.ag/_datapi/v2/charts")
         jup.candles = mock.Mock(side_effect=RateLimited("api.jup.ag HTTP 429"))
         met = Meteora(fh, "https://dlmm.datapi.meteora.ag")
-        feed = PriceFeed(jup, met)
+        feed = PriceFeed(jup, met, source="jup")
         cs, src = feed.candles(met.pool(POOL_A), "15m", 100)
         self.assertEqual(src, "meteora")
         self.assertGreater(len(cs), 50)
@@ -104,7 +104,7 @@ class TestRateLimits(unittest.TestCase):
         fh = FakeHttp(w)
         jup = Jupiter(fh, "https://api.jup.ag/_datapi/v2/charts")
         met = Meteora(fh, "https://dlmm.datapi.meteora.ag")
-        feed = PriceFeed(jup, met)
+        feed = PriceFeed(jup, met, source="jup")
         n0 = sum("jup.ag" in u for u in fh.calls)
         cs, src = feed.candles(met.pool(POOL_A), "15m", 300)   # SOL pair: one call (quote=native)
         self.assertEqual(src, "jupiter")
@@ -128,7 +128,26 @@ class TestWholeRunJupiterBudget(unittest.TestCase):
         print(f"\nJupiter calls: learning {jup_learn}, one live check {jup_report}; "
               f"Meteora calls total {sum('meteora' in u for u in fh.calls)}")
         self.assertEqual(jup_learn, 0)
-        self.assertLessEqual(jup_report, 3)
+        self.assertEqual(jup_report, 0)          # Meteora-only by default
+
+    def test_meteora_only_never_touches_jupiter_and_is_incremental(self):
+        from dlmm_advisor.app import App
+        w = World()
+        fh = FakeHttp(w)
+        cfg = Config(wallets=[WALLET], db_path=os.path.join(tempfile.mkdtemp(), "t.db"))
+        validate(cfg)
+        self.assertNotIn("api.jup.ag", cfg.allowed_hosts)
+        app = App(cfg, http=fh)
+        app.analyze()
+        first = sum("ohlcv" in u for u in fh.calls)
+        app.analyze()                            # next 5-minute check
+        second = sum("ohlcv" in u for u in fh.calls) - first
+        print(f"\nMeteora OHLCV calls: first check {first}, each later check {second} (2 pools)")
+        self.assertLessEqual(second, 2)          # one small call per pool
+        self.assertFalse(any("jup.ag" in u for u in fh.calls))
+        cs, src = app.feed.candles(app.met.pool(POOL_A), "15m", 300)
+        self.assertEqual(src, "meteora")
+        self.assertGreaterEqual(len(cs), 250)    # full history still available from the cache
 
 
 if __name__ == "__main__":
@@ -159,3 +178,12 @@ class TestJupiterOverIPv6(unittest.TestCase):
         h.s.request = mock.Mock(return_value=Resp(200, {"ok": 1}))
         h.get("https://api.jup.ag/x")
         self.assertIs(h.ipv6["api.jup.ag"], True)
+
+
+class TestIPv6Logging(unittest.TestCase):
+    def test_other_hosts_not_marked_ipv6(self):
+        h = Http({"api.jup.ag", "dlmm.datapi.meteora.ag"}, rpm={"dlmm.datapi.meteora.ag": 6000},
+                 ipv6_hosts={"api.jup.ag": "::"})
+        h.s.request = mock.Mock(return_value=Resp(200, {"ok": 1}))
+        h.get("https://dlmm.datapi.meteora.ag/x")
+        self.assertNotIn("dlmm.datapi.meteora.ag", h.ipv6)

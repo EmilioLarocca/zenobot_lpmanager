@@ -32,20 +32,21 @@ def doctor(app) -> int:
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         _warn("running as root: use the dedicated service user (see deploy/install.sh)")
 
-    print("Jupiter charts")
-    try:
-        cs = app.jup.candles(SOL, cfg.timeframe, 20)
-        if cs and cs[-1].c > 0:
-            age = now() - cs[-1].t
-            _ok(f"SOL {cfg.timeframe} candles: {len(cs)}, last close ${cs[-1].c:.2f}, {age // 60} min old")
-            if age > 3 * TF_SEC[cfg.timeframe]:
-                _warn("last candle is old: check the `to` parameter / timeframe")
-        else:
+    if cfg.uses_jupiter:
+        print("Jupiter charts")
+        try:
+            cs = app.jup.candles(SOL, cfg.timeframe, 20)
+            if cs and cs[-1].c > 0:
+                age = now() - cs[-1].t
+                _ok(f"SOL {cfg.timeframe} candles: {len(cs)}, last close ${cs[-1].c:.2f}, {age // 60} min old")
+                if age > 3 * TF_SEC[cfg.timeframe]:
+                    _warn("last candle is old: check the `to` parameter / timeframe")
+            else:
+                fails += 1
+                _bad("no candles returned (check jup_base)")
+        except ApiError as e:
             fails += 1
-            _bad("no candles returned (check jup_base)")
-    except ApiError as e:
-        fails += 1
-        _bad(f"{e}")
+            _bad(f"{e}")
 
     print("Meteora DLMM API")
     try:
@@ -100,11 +101,14 @@ def doctor(app) -> int:
     for h in jh:
         st = app.http.ipv6[h]
         if st:
-            _ok(f"{h} reached over IPv6: Jupiter sees a different IP than zenobot (IPv4)")
+            _ok(f"{h} reached over IPv6: it sees a different IP than zenobot (IPv4)")
         elif st is False:
-            _warn(f"{h} not reachable over IPv6: using IPv4, the same IP as zenobot (budget still protects it)")
-    _ok(f"Jupiter budget {cfg.jup_rpm:g}/min (pauses {cfg.jup_penalty_minutes:g} min after any 429), "
-        f"Meteora {cfg.meteora_rpm:g}/min, no inbound ports")
+            _ok(f"{h} has no IPv6: using IPv4 (same IP as zenobot), kept far below its limits by the budget")
+    if cfg.uses_jupiter:
+        _ok(f"Jupiter budget {cfg.jup_rpm:g}/min (pauses {cfg.jup_penalty_minutes:g} min after any 429)")
+    else:
+        _ok("Jupiter is never contacted (Meteora-only prices): zero impact on zenobot's Jupiter limits")
+    _ok(f"Meteora {cfg.meteora_rpm:g}/min, no inbound ports")
     _ok(f"calls made by this check: {dict(app.http.stats)}")
     print("\nAll good." if not fails else f"\n{fails} problem(s).")
     return 1 if fails else 0

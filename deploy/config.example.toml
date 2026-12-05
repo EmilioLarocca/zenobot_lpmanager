@@ -8,12 +8,12 @@ log_level = "INFO"
 [market]
 timeframe = "15m"           # indicator timeframe: 1m 5m 15m 30m 1h 4h 1d
 candles = 300               # candles used for indicators (max 1000)
-price_source = "jup"        # live candles: "jup" (Jupiter charts) or "meteora" (pool OHLCV); auto-fallback
-history_price_source = "meteora"  # learning replays: Meteora pool OHLCV (keeps Jupiter calls minimal)
+price_source = "meteora"    # live candles: "meteora" (pool's own price; Jupiter never contacted) or "jup"
+history_price_source = "meteora"  # learning replays: Meteora pool OHLCV
 jup_base = "https://api.jup.ag/_datapi/v2/charts"
 meteora_base = "https://dlmm.datapi.meteora.ag"
-# The server IP is shared with zenobot_alerts. These budgets keep the advisor far below
-# the APIs' limits so it can never get the IP rate-limited and starve the alert bot.
+# The server IP is shared with zenobot_alerts. With both sources = "meteora" the advisor never calls
+# Jupiter (zenobot's busiest API). The Jupiter settings below only matter if you switch to "jup".
 jup_rpm = 6                 # Jupiter calls per minute (hard max 12; zenobot uses up to 20/min of charts)
 jup_penalty_minutes = 15    # after ANY 429 from Jupiter, stop calling it for this long (Meteora is used instead)
 jup_ipv6 = true             # call Jupiter over the server's IPv6 = a different IP than zenobot (IPv4).

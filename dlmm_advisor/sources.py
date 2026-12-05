@@ -338,7 +338,7 @@ class PriceFeed:
     Each source falls back to the other.
     """
 
-    def __init__(self, jup: Jupiter, met: Meteora, source: str = "jup", history_source: str = "meteora",
+    def __init__(self, jup: Jupiter | None, met: Meteora, source: str = "meteora", history_source: str = "meteora",
                  mismatch_tol: float = 0.08, live_ttl: float = 60):
         self.jup = jup
         self.met = met
@@ -347,6 +347,8 @@ class PriceFeed:
         self.tol = mismatch_tol
         self.live_ttl = live_ttl
         self._bad_jup: set[str] = set()
+        # live Meteora candles kept in memory: each check only downloads the newest ones
+        self._live: dict[tuple[str, str], dict[int, Candle]] = {}
 
     def _jup_pair(self, pool: PoolInfo, tf: str, count: int, end: int | None) -> list[Candle]:
         kw = {"live_ttl": self.live_ttl}
@@ -356,15 +358,26 @@ class PriceFeed:
         cy = None if pool.mint_y in STABLE_MINTS else self.jup.candles(pool.mint_y, tf, count, end, **kw)
         return ratio_candles(cx, cy)
 
-    def _met_pair(self, pool: PoolInfo, tf: str, start: int, end: int) -> list[Candle]:
+    def _met_pair(self, pool: PoolInfo, tf: str, start: int, end: int, live: bool = False) -> list[Candle]:
         native = TF_MET_NATIVE[tf]
-        cs = self.met.ohlcv(pool.address, native, start, end)
-        if TF_SEC[tf] > MET_SEC[native]:
+        nsec = MET_SEC[native]
+        if live:
+            cache = self._live.setdefault((pool.address, native), {})
+            # cache already covers the start: fetch only from the last two candles (the last one was partial)
+            fetch_from = max(cache) - nsec if cache and min(cache) <= start + nsec else start
+            for c in self.met.ohlcv(pool.address, native, fetch_from, end):
+                cache[c.t] = c
+            for t in [t for t in cache if t < start - 2 * nsec]:
+                del cache[t]
+            cs = [cache[t] for t in sorted(cache) if start - nsec <= t <= end]
+        else:
+            cs = self.met.ohlcv(pool.address, native, start, end)
+        if TF_SEC[tf] > nsec:
             cs = resample(cs, TF_SEC[tf])
         return cs
 
     def _try_jup(self, pool: PoolInfo, tf: str, count: int, end: int, live: bool) -> list[Candle] | None:
-        if pool.address in self._bad_jup or not pool.mint_x:
+        if self.jup is None or pool.address in self._bad_jup or not pool.mint_x:
             return None
         try:
             cs = self._jup_pair(pool, tf, count, end)
@@ -381,9 +394,9 @@ class PriceFeed:
             return None
         return cs or None
 
-    def _try_met(self, pool: PoolInfo, tf: str, start: int, end: int) -> list[Candle] | None:
+    def _try_met(self, pool: PoolInfo, tf: str, start: int, end: int, live: bool = False) -> list[Candle] | None:
         try:
-            return self._met_pair(pool, tf, start, end) or None
+            return self._met_pair(pool, tf, start, end, live) or None
         except ApiError as e:
             log.warning("%s: Meteora OHLCV failed: %s", pool.label, e)
             return None
@@ -396,7 +409,8 @@ class PriceFeed:
         order = prefer or (self.source if live else self.history_source)
         sources = ("jup", "meteora") if order == "jup" else ("meteora", "jup")
         for src in sources:
-            cs = self._try_jup(pool, tf, count, end, live) if src == "jup" else self._try_met(pool, tf, start, end)
+            cs = (self._try_jup(pool, tf, count, end, live) if src == "jup"
+                  else self._try_met(pool, tf, start, end, live))
             if cs:
                 return cs, "jupiter" if src == "jup" else "meteora"
         return [], "none"

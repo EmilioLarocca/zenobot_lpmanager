@@ -83,7 +83,8 @@ class Http:
         if self.ipv6.get(host) is None:
             self.ipv6[host] = False
             self.s.mount(f"https://{host}/", HTTPAdapter())
-            log.warning("%s is not reachable over IPv6 (%s): using IPv4 (shared with zenobot)", host, err)
+            log.info("%s has no IPv6 route (%s): using IPv4, budget-limited to protect zenobot",
+                     host, type(err).__name__)
             return True
         return False
 
@@ -145,7 +146,7 @@ class Http:
                 time.sleep(delay)
                 delay *= 2
                 continue
-            if self.ipv6.get(host) is None:
+            if host in self.ipv6 and self.ipv6[host] is None:   # only hosts we route over IPv6
                 self.ipv6[host] = True
                 log.info("%s reached over IPv6 (separate address from zenobot's IPv4)", host)
             if r.status_code == 429:

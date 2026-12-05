@@ -2,6 +2,8 @@
 Description=DLMM Advisor (read-only Meteora position analysis)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -17,8 +19,6 @@ ExecStartPre=+/opt/dlmm-advisor/check-token.sh
 ExecStart=/opt/dlmm-advisor/venv/bin/python -m dlmm_advisor run
 Restart=always
 RestartSec=30
-StartLimitIntervalSec=600
-StartLimitBurst=5
 
 # --- always yield to zenobot_alerts (Docker) on this server ---
 Nice=10

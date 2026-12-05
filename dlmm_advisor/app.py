@@ -35,10 +35,10 @@ class App:
             rpm={jup_host: cfg.jup_rpm, met_host: cfg.meteora_rpm},
             penalty_s={jup_host: cfg.jup_penalty_minutes * 60, met_host: 300},
             extra_headers=headers,
-            ipv6_hosts={jup_host: cfg.jup_ipv6_source} if cfg.jup_ipv6 else None)
+            ipv6_hosts={jup_host: cfg.jup_ipv6_source} if cfg.jup_ipv6 and cfg.uses_jupiter else None)
         self.met = Meteora(self.http, cfg.meteora_base)
         self.jup = Jupiter(self.http, cfg.jup_base)
-        self.feed = PriceFeed(self.jup, self.met, cfg.price_source, cfg.history_price_source,
+        self.feed = PriceFeed(self.jup if cfg.uses_jupiter else None, self.met, cfg.price_source, cfg.history_price_source,
                               live_ttl=max(60, cfg.poll_minutes * 60 - 30))
         self.store = Store(cfg.db_path)
         self.learner = Learner(cfg, self.met, self.feed, self.store)

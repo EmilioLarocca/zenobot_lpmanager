@@ -28,7 +28,7 @@ class Config:
     # market
     timeframe: str = "15m"
     candles: int = 300
-    price_source: str = "jup"          # live candles: jup | meteora
+    price_source: str = "meteora"      # live candles: meteora (default, never touches Jupiter) | jup
     history_price_source: str = "meteora"  # learning: meteora keeps Jupiter calls minimal
     jup_base: str = "https://api.jup.ag/_datapi/v2/charts"
     jup_api_key: str = ""
@@ -67,8 +67,14 @@ class Config:
     repeat_urgent_hours: float = 2.0
 
     @property
+    def uses_jupiter(self) -> bool:
+        return "jup" in (self.price_source, self.history_price_source)
+
+    @property
     def allowed_hosts(self) -> set[str]:
-        hosts = {urlparse(self.jup_base).hostname, urlparse(self.meteora_base).hostname}
+        hosts = {urlparse(self.meteora_base).hostname}
+        if self.uses_jupiter:   # with Meteora-only settings Jupiter is not even reachable from the code
+            hosts.add(urlparse(self.jup_base).hostname)
         if self.telegram_enabled:
             hosts.add("api.telegram.org")
         return {h for h in hosts if h}
