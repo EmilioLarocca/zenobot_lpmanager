@@ -56,7 +56,9 @@ class Config:
     risk_aversion: float = 0.25
     learn_days_back: int = 180
     scalp_max_minutes: float = 30.0   # positions held up to this long are analysed as scalps
-    chain_gap_minutes: float = 10.0   # reopened within this time with one edge kept = same trade extended
+    chain_gap_minutes: float = 10.0
+    measure_in: str = "usd"             # "usd" or "quote": unit for P&L, stops and replays of SOL pairs
+    fee_share_prior: float = 0.3        # your share of the active bin when a pool has too little data to fit it   # reopened within this time with one edge kept = same trade extended
     min_samples: int = 8
     shrinkage_k: float = 5.0
     # telegram
@@ -149,6 +151,9 @@ def validate(cfg: Config) -> None:
             raise SystemExit(f"[config] only https endpoints are allowed: {base}")
     if cfg.telegram_enabled and not (cfg.telegram_bot_token and cfg.telegram_chat_id):
         raise SystemExit("[config] telegram enabled but TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID missing")
+    if cfg.measure_in not in ("usd", "quote"):
+        raise SystemExit("[config] measure_in must be 'usd' or 'quote'")
+    cfg.fee_share_prior = max(0.02, min(float(cfg.fee_share_prior), 0.95))
     if cfg.history_price_source not in ("jup", "meteora"):
         raise SystemExit("[config] history_price_source must be 'jup' or 'meteora'")
     cfg.candles = max(60, min(int(cfg.candles), 1000))

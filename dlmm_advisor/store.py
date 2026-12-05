@@ -37,6 +37,15 @@ CREATE TABLE IF NOT EXISTS alerts (
     action TEXT NOT NULL,
     sent_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS candles (
+    pool TEXT NOT NULL, sec INTEGER NOT NULL, t INTEGER NOT NULL,
+    o REAL, h REAL, l REAL, c REAL, v REAL,
+    PRIMARY KEY (pool, sec, t)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS candle_ranges (
+    pool TEXT NOT NULL, sec INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS candle_ranges_idx ON candle_ranges(pool, sec);
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT
@@ -71,6 +80,11 @@ class Store:
                             (address, pool, closed_at, now(), json.dumps(data)))
             self.db.commit()
 
+    def samples_for_pool(self, pool: str) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute("SELECT data FROM closed_samples WHERE pool=?", (pool,)).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
     def samples(self, since: int = 0) -> list[dict]:
         with self.lock:
             rows = self.db.execute("SELECT data FROM closed_samples WHERE COALESCE(closed_at,0) >= ? "
@@ -80,6 +94,22 @@ class Store:
     def delete_samples(self, addresses: list[str]) -> None:
         with self.lock:
             self.db.executemany("DELETE FROM closed_samples WHERE address=?", [(a,) for a in addresses])
+            self.db.commit()
+
+    def sample_version(self, address: str) -> int:
+        """0 = not analysed yet; otherwise the model version that analysed it (1 for older results)."""
+        with self.lock:
+            r = self.db.execute("SELECT data FROM closed_samples WHERE address=?", (address,)).fetchone()
+        if not r:
+            return 0
+        d = json.loads(r[0])
+        if d.get("kind") == "scalp" or d.get("skip") in ("missing time or range",):
+            return 10**6        # scalps and unusable records do not depend on the replay model
+        return int(d.get("v", 1))
+
+    def delete_pool_signatures_all(self) -> None:
+        with self.lock:
+            self.db.execute("DELETE FROM kv WHERE key LIKE 'poolsig:%'")
             self.db.commit()
 
     def delete_pool_signatures(self, pools: set[str]) -> None:
@@ -129,6 +159,37 @@ class Store:
     def set_alert(self, key: str, action: str) -> None:
         with self.lock:
             self.db.execute("INSERT OR REPLACE INTO alerts VALUES (?,?,?)", (key, action, now()))
+            self.db.commit()
+
+    # --- candle cache (finished candles never change: download once) ------
+    def cached_ranges(self, pool: str, sec: int) -> list[tuple[int, int]]:
+        with self.lock:
+            return [(a, b) for a, b in self.db.execute(
+                "SELECT start, end FROM candle_ranges WHERE pool=? AND sec=? ORDER BY start", (pool, sec))]
+
+    def put_candles(self, pool: str, sec: int, rows: list[tuple], covered: tuple[int, int] | None) -> None:
+        with self.lock:
+            self.db.executemany("INSERT OR REPLACE INTO candles VALUES (?,?,?,?,?,?,?,?)",
+                                [(pool, sec, *r) for r in rows])
+            if covered and covered[1] > covered[0]:
+                s0, e0 = covered
+                for a, b in self.db.execute("SELECT start, end FROM candle_ranges WHERE pool=? AND sec=? "
+                                            "AND end >= ? AND start <= ?", (pool, sec, s0 - sec, e0 + sec)).fetchall():
+                    s0, e0 = min(s0, a), max(e0, b)
+                self.db.execute("DELETE FROM candle_ranges WHERE pool=? AND sec=? AND end >= ? AND start <= ?",
+                                (pool, sec, s0, e0))
+                self.db.execute("INSERT INTO candle_ranges VALUES (?,?,?,?)", (pool, sec, s0, e0))
+            self.db.commit()
+
+    def get_candles(self, pool: str, sec: int, start: int, end: int) -> list[tuple]:
+        with self.lock:
+            return self.db.execute("SELECT t, o, h, l, c, v FROM candles WHERE pool=? AND sec=? AND t BETWEEN ? AND ? "
+                                   "ORDER BY t", (pool, sec, start, end)).fetchall()
+
+    def clear_candles(self) -> None:
+        with self.lock:
+            self.db.execute("DELETE FROM candles")
+            self.db.execute("DELETE FROM candle_ranges")
             self.db.commit()
 
     # --- kv -------------------------------------------------------------

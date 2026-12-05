@@ -122,11 +122,20 @@ unzip -o dlmm-advisor.zip && cd dlmm-advisor && sudo bash deploy/install.sh   # 
 ```
 Your config, secrets and learned data are kept.
 
+## How the replays are made more realistic
+
+- **Fees follow volume.** In each replay, fees are earned candle by candle from the volume actually traded while the price was in range. They're calibrated so the replay of the real position earns exactly the fees it really earned.
+- **Diminishing returns on concentration.** A narrower range earns more per dollar only while your liquidity is a small part of the active bin. How fast that fades is fitted **per pool** from your own positions in it: their liquidity per bin against fees per unit of volume. That needs at least 4 positions in the pool whose liquidity per bin differs at least 2×. Otherwise a default share (`fee_share_prior`, 30%) is assumed.
+- **USD or quote token.** With `measure_in = "usd"` (default), SOL pairs are measured in USD using SOL's price history from Meteora's deepest SOL-USDC pool, found automatically. Stops then trigger on USD value, both live and in replays. After an early exit, proceeds are assumed to stay in the quote token until the original close time. `measure_in = "quote"` measures SOL pairs in SOL.
+- **Rules by pool type.** Besides market type (ranging, trending up, trending down), rules are learned per pool volatility class: calm, medium or high, by hourly volatility at entry. Live advice uses the most specific group with at least 5 replayed positions, and each message says which group.
+- **Candles are kept on disk.** Finished candles never change, so they're downloaded once. Re-learns, resets and restarts reuse them.
+- **Out-of-sample check.** Rules are learned from your older 70% of positions and applied to the newest 30%, which they never saw, then compared with what you actually did. This covers range width, stop and exit timing, rebalancing, and the scalp volume levels. Results appear in `/params` and the "Learning finished" message. **A rule that made those recent positions worse is not applied**: the advisor keeps your usual approach or the default, and the message says so.
+- When the model changes, older results are re-analysed automatically on the next learning pass.
+
 ## Limits
 
-- The value model assumes a **Spot** distribution (equal value per bin). Curve and Bid-Ask positions are approximated. The model check in `params` tells you how far off it is on your own history.
-- Fees in the replay scale with concentration (same capital over fewer bins earns more per bin). That's first-order: it ignores your liquidity becoming a large share of the active bin.
-- Counterfactuals are measured in the pool's quote token (SOL or USDC). USD P&L also moves with SOL's own price.
-- Meteora OHLCV returns at most about 72 candles per request. The advisor adapts to that automatically.
-- Learned rules need history. Until you have `min_samples` (8) usable closed positions, defaults are blended in, and the messages say so.
-- Run `python3 -m unittest discover tests` for the offline test suite. It uses a simulated Meteora and Jupiter.
+- The value model assumes a **Spot** distribution (equal value per bin). Curve and Bid-Ask positions are approximated. The model check in `/params` shows how far off it is on your own history. Reading the real shape needs a Solana RPC connection; that can be added later if the check shows it matters.
+- The out-of-sample check measures gains on replays, so it's only as good as the replay model. Read it together with the model check.
+- Volume per candle comes from Meteora's candles. Their unit isn't documented, but every use is calibrated per position or per pool, so the unit cancels out.
+- Meteora returns at most about 72 candles per request. The advisor adapts and caches them.
+- Run `python3 -m unittest discover tests` for the offline test suite. It uses a simulated Meteora.

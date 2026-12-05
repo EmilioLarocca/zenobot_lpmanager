@@ -179,10 +179,11 @@ def parse_pool(d: dict) -> PoolInfo:
 
 
 class Meteora:
-    def __init__(self, http: Http, base: str):
+    def __init__(self, http: Http, base: str, cache=None):
         self.http = http
         self.base = base.rstrip("/")
         self._span: dict[str, int] = {}
+        self.cache = cache   # a Store: finished candles are kept on disk and never downloaded twice
 
     def _paged(self, path: str, params: dict, list_key: str, page_size: int, ttl: float = 0) -> Iterator[dict]:
         page = 1
@@ -214,6 +215,27 @@ class Meteora:
         return d.get("events") or []
 
     def ohlcv(self, pool: str, native_tf: str, start: int, end: int) -> list[Candle]:
+        """Candles from the on-disk cache where already downloaded; only the gaps are requested."""
+        if self.cache is None:
+            return self._ohlcv_net(pool, native_tf, start, end)
+        step = MET_SEC[native_tf]
+        final_end = min(end, now() - 2 * step)          # candles older than this will never change
+        gaps, cur = [], start
+        for a, b in self.cache.cached_ranges(pool, step):
+            if b < cur or a > end:
+                continue
+            if a > cur:
+                gaps.append((cur, a))
+            cur = max(cur, b)
+        if cur < end:
+            gaps.append((cur, end))
+        for gs, ge in gaps:
+            cs = self._ohlcv_net(pool, native_tf, gs, ge)
+            covered = (gs, min(ge, final_end)) if min(ge, final_end) > gs else None
+            self.cache.put_candles(pool, step, [(c.t, c.o, c.h, c.l, c.c, c.v) for c in cs], covered)
+        return [Candle(*r) for r in self.cache.get_candles(pool, step, start, end)]
+
+    def _ohlcv_net(self, pool: str, native_tf: str, start: int, end: int) -> list[Candle]:
         """Pool OHLCV between start and end. Meteora caps the range per request (undocumented), so
         the window starts at 72 candles (what it accepts today) and halves on "time range too large";
         the working size is remembered per timeframe."""
@@ -435,6 +457,68 @@ class PriceFeed:
         if pool.current_price <= 0:
             return True
         return abs(cs[-1].c / pool.current_price - 1) <= self.tol
+
+
+class SolUsd:
+    """SOL's USD price history from Meteora's deepest SOL-USDC DLMM pool (found automatically,
+    candles cached on disk). Used to measure SOL-pair positions in USD."""
+
+    USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+    def __init__(self, met: Meteora, store=None):
+        self.met = met
+        self.store = store
+        self._pool: tuple[str, bool] | None = None
+        self._failed_at = 0
+
+    def pool(self) -> tuple[str, bool] | None:
+        """(address, inverted). inverted=True when the pool is USDC-SOL (price = SOL per USDC)."""
+        if self._pool:
+            return self._pool
+        if self.store is not None:
+            hit = self.store.get("sol_usd_pool")
+            if hit:
+                self._pool = (hit[0], bool(hit[1]))
+                return self._pool
+        if now() - self._failed_at < 3600:
+            return None
+        for x, y, inv in ((SOL_MINT, self.USDC, False), (self.USDC, SOL_MINT, True)):
+            try:
+                d = self.met.http.get(f"{self.met.base}/pools",
+                                      {"filter_by": f"token_x={x} && token_y={y} && is_blacklisted=false",
+                                       "sort_by": "tvl:desc", "page": 1, "page_size": 1}, ttl=3600)
+            except ApiError as e:
+                log.warning("SOL/USD pool lookup failed: %s", e)
+                continue
+            rows = d.get("data") or []
+            if rows and rows[0].get("address"):
+                self._pool = (rows[0]["address"], inv)
+                if self.store is not None:
+                    self.store.set("sol_usd_pool", [self._pool[0], inv])
+                log.info("SOL/USD prices from Meteora pool %s (%s)", self._pool[0][:8], rows[0].get("name"))
+                return self._pool
+        self._failed_at = now()
+        return None
+
+    def series(self, times: list[int], native: str = "5m") -> list[float] | None:
+        """SOL/USD at each timestamp (last candle close at or before it)."""
+        pl = self.pool()
+        if not pl or not times:
+            return None
+        step = MET_SEC[native]
+        try:
+            cs = self.met.ohlcv(pl[0], native, times[0] - step, times[-1])
+        except ApiError:
+            return None
+        if not cs:
+            return None
+        out, j, last = [], 0, cs[0].c
+        for t in times:
+            while j < len(cs) and cs[j].t <= t:
+                last = cs[j].c
+                j += 1
+            out.append((1 / last if pl[1] else last) if last > 0 else 0.0)
+        return out
 
 
 def pick_history_tf(duration_s: int, max_candles: int = 1000) -> str:

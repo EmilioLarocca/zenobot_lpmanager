@@ -16,6 +16,7 @@ TOKB = "TokB1111111111111111111111111111111111111111"
 POOL_A = "PoolA111111111111111111111111111111111111111"
 POOL_B = "PoolB111111111111111111111111111111111111111"
 WALLET = "Wa11et1111111111111111111111111111111111111"
+POOL_SOL = "Poo1So1Usdc11111111111111111111111111111111"
 
 STEP = 300
 NOW = (int(time.time()) // STEP) * STEP
@@ -51,6 +52,8 @@ class World:
 
     def pool_price(self, pool, t):
         i = self.idx(t)
+        if pool == POOL_SOL:
+            return self.sol[i]
         return self.a_in_sol[i] if pool == POOL_A else self.b_usd[i]
 
     def usd(self, mint, t):
@@ -148,6 +151,10 @@ class World:
 
     # -- HTTP routing ----------------------------------------------------------
     def pool_json(self, pool):
+        if pool == POOL_SOL:
+            return {"address": POOL_SOL, "name": "SOL-USDC", "token_x": {"address": SOL, "symbol": "SOL"},
+                    "token_y": {"address": USDC, "symbol": "USDC"}, "pool_config": {"bin_step": 4},
+                    "current_price": self.sol[-1], "tvl": 5e6, "volume": {"24h": 1e7}, "fees": {"24h": 4000}}
         if pool == POOL_A:
             tx = {"address": TOKA, "symbol": "TOKA", "price": self.usd(TOKA, NOW)}
             ty = {"address": SOL, "symbol": "SOL", "price": self.usd(SOL, NOW)}
@@ -221,6 +228,12 @@ class World:
         if m:
             return self.pool_json(m.group(1))
         if path == "/pools":
+            self.pool_queries = getattr(self, "pool_queries", 0) + 1
+            fb = (params or {}).get("filter_by", "")
+            if f"token_x={SOL}" in fb and f"token_y={USDC}" in fb:
+                return {"data": [self.pool_json(POOL_SOL)]}
+            if "token_x=" in fb:
+                return {"data": []}
             return {"data": [self.pool_json(POOL_A)]}
         raise AssertionError(f"unrouted {url}")
 

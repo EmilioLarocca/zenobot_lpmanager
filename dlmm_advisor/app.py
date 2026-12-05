@@ -16,7 +16,7 @@ from .notify import Telegram, TokenConflict
 from . import chains as range_ext
 from .report import advice_text, closed_card, digest_text, extension_card, params_text
 from .scalps import scalps_text
-from .sources import Jupiter, Meteora, PriceFeed
+from .sources import Jupiter, Meteora, PriceFeed, SolUsd
 from .store import Store
 from .util import esc, mask, now
 from urllib.parse import urlparse
@@ -40,14 +40,15 @@ class App:
             ipv6_hosts={jup_host: cfg.jup_ipv6_source} if cfg.jup_ipv6 and cfg.uses_jupiter else None)
         # learning gets its OWN client and budget, so background learning never delays live checks or commands
         self.http_learn = http or Http({met_host}, rpm={met_host: cfg.meteora_rpm}, penalty_s={met_host: 300})
-        self.met = Meteora(self.http, cfg.meteora_base)
-        self.met_learn = Meteora(self.http_learn, cfg.meteora_base)
+        self.store = Store(cfg.db_path)
+        self.met = Meteora(self.http, cfg.meteora_base, cache=self.store)
+        self.met_learn = Meteora(self.http_learn, cfg.meteora_base, cache=self.store)
         self.jup = Jupiter(self.http, cfg.jup_base)
         self.feed = PriceFeed(self.jup if cfg.uses_jupiter else None, self.met, cfg.price_source, cfg.history_price_source,
                               live_ttl=max(60, cfg.poll_minutes * 60 - 30))
-        self.store = Store(cfg.db_path)
         self.learner = Learner(cfg, self.met_learn, self.feed, self.store)
         self.learner.met_live = self.met
+        self.learner.solusd = SolUsd(self.met_learn, self.store)
         self.advisor = Advisor(cfg, self.met, self.feed, self.store)
         # the advisor's OWN bot. Sending and command polling use separate sessions (two threads).
         tg_http = http or Http({"api.telegram.org"}, rpm={"api.telegram.org": 20}, penalty_s={"api.telegram.org": 30})
@@ -85,7 +86,9 @@ class App:
                 if notify_done and p and not self.learner.progress.get("running"):
                     lines = [f"✅ <b>Learning finished</b>: {p.get('n', 0)} closed positions analysed, "
                              f"{p.get('n_sim', 0)} replayed. Send /params for the full rules."]
-                    lines += ["• " + esc(x) for x in p.get("insights", [])[:4]]
+                    val = [x for x in p.get("insights", []) if x.startswith("Out-of-sample")]
+                    lines += ["• " + esc(x) for x in [x for x in p.get("insights", []) if x not in val][:3]]
+                    lines += ["🧪 " + esc(x) for x in val]
                     self.notify("\n".join(lines))
             except Exception:
                 log.exception("background learning failed (will retry at the daily digest)")
@@ -105,6 +108,7 @@ class App:
     def _learn(self) -> dict:
         self.learner.progress = {"running": True, "phase": "starting", "started": time.time()}
         try:
+            self.learner.migrate_model()
             self.learner.migrate_scalps()
             added = 0
             for w in self.cfg.wallets:

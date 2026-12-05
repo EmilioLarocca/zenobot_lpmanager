@@ -20,10 +20,10 @@ from collections import defaultdict
 
 from .config import Config
 from .indicators import snapshot
-from .model import Policy, RangeModel, bins_for, range_from_width, simulate
+from .model import Policy, RangeModel, VolumeFees, bins_for, fit_saturation, range_from_width, simulate
 from .net import ApiError
-from .sources import (SOL_MINT, STABLE_MINTS, TF_SEC, Candle, Meteora, PoolInfo, Position, PriceFeed,
-                      pick_history_tf)
+from .sources import (MET_SEC, SOL_MINT, STABLE_MINTS, TF_SEC, Candle, Meteora, PoolInfo, Position, PriceFeed,
+                      SolUsd, pick_history_tf)
 from . import chains as range_ext
 from .scalps import aggregate_scalps, build_scalp_sample, context_window, is_scalp
 from .store import Store
@@ -36,6 +36,7 @@ OOR_GRID = [0.5, 1, 2, 4, 8, 12, 24, 48, None]
 SL_GRID = [0.03, 0.05, 0.08, 0.12, 0.2, None]
 RB_GRID = [0.5, 1, 2, 4, 8, 12, 24]
 REGIMES = ("range", "trend_up", "trend_down")
+MODEL_VERSION = 2   # bump when the replay model changes: older results are redone automatically
 PRE_CANDLES = 120  # live-timeframe candles before entry used for the entry indicators
 HOLD_KEY = Policy().key()
 
@@ -56,6 +57,17 @@ def pool_from_portfolio(item: dict) -> PoolInfo:
 NATIVES = [("5m", 300), ("30m", 1800), ("1h", 3600), ("4h", 14400), ("24h", 86400)]
 PATH_TARGET = 70
 PRE_NATIVE, PRE_SEC, PRE_N = "30m", 1800, 72
+
+
+VOL_CLASSES = ("low", "mid", "high")
+
+
+def vol_class(sigma_pct: float | None, tf_sec: int) -> str | None:
+    """Pool type by volatility: per-candle sigma scaled to 1 hour. low < 1.5%/h <= mid < 5%/h <= high."""
+    if not sigma_pct:
+        return None
+    s1h = sigma_pct * math.sqrt(3600 / tf_sec)
+    return "low" if s1h < 1.5 else "mid" if s1h < 5 else "high"
 
 
 def path_native(duration_s: int) -> tuple[str, int]:
@@ -131,6 +143,7 @@ class Learner:
         self.feed = feed
         self.store = store
         self.met_live: Meteora | None = None   # set by the app: recent checks use the live budget
+        self.solusd: SolUsd | None = None      # set by the app: SOL/USD history to measure SOL pairs in USD
         self.progress: dict = {"running": False}
 
     # ------------------------------------------------------------------ collect
@@ -174,7 +187,7 @@ class Learner:
             except ApiError as e:
                 log.warning("positions for pool %s failed: %s", addr[:8], e)
                 continue
-            todo = [p for p in positions if p.is_closed and not self.store.has_sample(p.address)]
+            todo = [p for p in positions if p.is_closed and self.store.sample_version(p.address) < MODEL_VERSION]
             complete = True
             if todo:
                 pool = pool_from_portfolio(item)
@@ -193,9 +206,10 @@ class Learner:
                         nat, sec = path_native(p.closed - p.created)
                         wanted += [(PRE_NATIVE, p.created - PRE_N * PRE_SEC, p.created), (nat, p.created - sec, p.closed)]
                 hist = PoolHistory(met, addr, wanted) if wanted else None
+                sat = self._fit_pool(pool, todo, hist)
                 for pos in todo:
                     try:
-                        smp = self.build_sample(pool, pos, hist)
+                        smp = self.build_sample(pool, pos, hist, sat)
                     except ApiError as e:
                         log.warning("sample %s skipped for now (API): %s", pos.address[:8], e)
                         complete = False
@@ -203,6 +217,7 @@ class Learner:
                     except Exception:
                         log.exception("sample %s failed", pos.address[:8])
                         smp = {"address": pos.address, "pool": pool.address, "skip": "error"}
+                    smp["v"] = MODEL_VERSION
                     self.store.put_sample(pos.address, pool.address, pos.closed, smp)
                     new_samples.append(smp)
             if complete:
@@ -218,6 +233,15 @@ class Learner:
     def recent_collect(self, wallet: str) -> list[dict]:
         """Positions closed in the last day, checked every few minutes (cheap: one call when nothing changed)."""
         return self.collect(wallet, days_back=1, quiet=True, met=self.met_live or self.met)
+
+    def migrate_model(self) -> None:
+        """One-time per model version: forget the 'pool unchanged' marks so every pool is checked again
+        and results from the older model are redone (they stay in use until replaced)."""
+        key = f"migration:model_v{MODEL_VERSION}"
+        if not self.store.get(key):
+            self.store.delete_pool_signatures_all()
+            self.store.set(key, True)
+            log.info("learning model v%d: earlier results will be refreshed on this pass", MODEL_VERSION)
 
     def migrate_scalps(self) -> int:
         """One-time: positions short enough to be scalps were skipped or replayed as regular positions
@@ -246,7 +270,25 @@ class Learner:
             pos.created = pos.created or ts[0]
             pos.closed = pos.closed or ts[-1]
 
-    def build_sample(self, pool: PoolInfo, pos: Position, hist: PoolHistory | None = None) -> dict:
+    def _fit_pool(self, pool: PoolInfo, todo: list[Position], hist: PoolHistory | None) -> tuple[float | None, bool]:
+        """How quickly extra concentration stops paying in this pool, fitted from your own positions in it:
+        (liquidity per bin, fees per unit of in-range volume) for each position."""
+        pts = [(x["L_usd"], x["g"]) for x in self.store.samples_for_pool(pool.address)
+               if x.get("L_usd") and x.get("g")]
+        for p in todo:
+            if hist is None or not (p.created and p.closed) or is_scalp(p, self.cfg.scalp_max_minutes):
+                continue
+            if p.min_price <= 0 or p.deposits_usd <= 0 or p.fees_total_usd <= 0:
+                continue
+            cs, _, _ = hist.path(p.created, p.closed)
+            m = RangeModel(p.min_price, p.max_price, pool.bin_step or 1)
+            u = sum(c.v for c in cs if p.created < c.t <= p.closed and m.in_range(c.c))
+            if u > 0:
+                pts.append((p.deposits_usd / m.n, p.fees_total_usd / u))
+        return fit_saturation(pts)
+
+    def build_sample(self, pool: PoolInfo, pos: Position, hist: PoolHistory | None = None,
+                     sat: tuple[float | None, bool] = (None, False)) -> dict:
         cfg = self.cfg
         self._fill_times(pos)
         base = {
@@ -293,6 +335,7 @@ class Learner:
                          ("atr_pct", "vol_pct", "rsi", "adx", "bb_width_pct", "bb_pos", "ema_slope_pct",
                           "change_24h_pct")}
         base["entry_tf_sec"] = snap_sec
+        base["vol_class"] = vol_class(sigma_live, live_sec)
 
         # price path during the position's life
         if hist is not None:
@@ -321,9 +364,38 @@ class Learner:
         actual = RangeModel(pos.min_price, pos.max_price, pool.bin_step, p_ref=p0)
         rel0 = clamp(actual.rel_position(p0), 0.0, 1.0)
         fees_frac = pos.fees_total_usd / pos.deposits_usd if pos.deposits_usd > 0 else 0.0
-        probe = simulate(cs, s_idx, e_idx, actual, 0.0, Policy(), tfh)
-        fee_rate = fees_frac / probe.fee_units if probe.fee_units > 0 else 0.0
-        hold = simulate(cs, s_idx, e_idx, actual, fee_rate, Policy(), tfh)
+
+        # measuring unit: USD (SOL pairs converted with SOL/USD history) or the pool's quote token
+        usd = None
+        if cfg.measure_in == "usd" and pool.mint_y == SOL_MINT and self.solusd is not None:
+            usd = self.solusd.series([c.t for c in cs], tf_h if tf_h in MET_SEC else "5m")
+        stable = pool.mint_y in STABLE_MINTS
+        base["measured_in"] = "usd" if (usd or stable) else "quote"
+        actual_pct = pos.pnl_pct if base["measured_in"] == "usd" else base["quote_pnl_pct"]
+
+        # fees: from the volume traded while in range (calibrated to the fees really earned)
+        fm = None
+        fee_rate = 0.0
+        u = sum(cs[i].v for i in range(s_idx + 1, e_idx + 1) if actual.in_range(cs[i].c))
+        if u > 0 and fees_frac > 0:
+            b, fitted = sat
+            if not fitted:
+                prior = cfg.fee_share_prior
+                b = (pos.deposits_usd / actual.n) * (1 - prior) / prior
+            fm = VolumeFees([c.v for c in cs], 1.0, pos.deposits_usd, actual.n, b)
+            probe = simulate(cs, s_idx, e_idx, actual, 0.0, Policy(), tfh, fees_model=fm)
+            fm.coef = fees_frac / probe.fees if probe.fees > 0 else 0.0
+            base.update({"fee_model": "volume", "fee_share_fitted": fitted,
+                         "L_usd": pos.deposits_usd / actual.n, "g": pos.fees_total_usd / u})
+        else:
+            probe = simulate(cs, s_idx, e_idx, actual, 0.0, Policy(), tfh)
+            fee_rate = fees_frac / probe.fee_units if probe.fee_units > 0 else 0.0
+            base["fee_model"] = "time"
+
+        def run(model, pol, fr=None):
+            return simulate(cs, s_idx, e_idx, model, fee_rate if fr is None else fr, pol, tfh, fees_model=fm, usd=usd)
+
+        hold = run(actual, Policy())
 
         base.update({
             "p0": p0, "p_exit": p1, "rel0": rel0, "bins": actual.n, "fee_rate_h": fee_rate,
@@ -331,7 +403,7 @@ class Learner:
             "inrange_frac": hold.inrange_h / hold.hours if hold.hours else 0.0,
             "exit_side": "in" if actual.in_range(p1) else ("above" if p1 > pos.max_price else "below"),
             "hold_ret": hold.ret, "max_dd": hold.max_dd,
-            "model_err_pp": (hold.ret * 100 - base["quote_pnl_pct"]) if base["quote_pnl_pct"] is not None else None,
+            "model_err_pp": (hold.ret * 100 - actual_pct) if actual_pct is not None else None,
         })
 
         sigma = sigma_live / 100
@@ -345,20 +417,21 @@ class Learner:
                 lw = 2 * m * sigma_h
                 pl, pu = range_from_width(p0, lw, rel0)
                 n_alt = bins_for(lw, pool.bin_step)
-                # fees scale with liquidity concentration: same capital over fewer bins earns more per bin
-                fr = fee_rate * clamp(actual.n / n_alt, 0.02, 20.0)
                 alt = RangeModel(pl, pu, pool.bin_step, p_ref=p0)
-                width[f"{m:g}"] = simulate(cs, s_idx, e_idx, alt, fr, Policy(), tfh).ret
+                # volume model: your share of each bin follows your liquidity per bin (with saturation);
+                # time model fallback: fees scale with concentration
+                fr = fee_rate * clamp(actual.n / n_alt, 0.02, 20.0)
+                width[f"{m:g}"] = run(alt, Policy(), fr).ret
         exits: dict[str, float] = {}
         for oor in OOR_GRID:
             for sl in SL_GRID:
                 pol = Policy(oor_exit_h=oor, stop_loss=sl)
-                exits[pol.key()] = simulate(cs, s_idx, e_idx, actual, fee_rate, pol, tfh).ret
+                exits[pol.key()] = run(actual, pol).ret
         reb: dict[str, float] = {}
         cost = cfg.rebalance_cost_pct / 100
         for rb in RB_GRID:
             pol = Policy(rebalance_after_h=rb, rebalance_cost=cost)
-            reb[f"{rb:g}"] = simulate(cs, s_idx, e_idx, actual, fee_rate, pol, tfh).ret
+            reb[f"{rb:g}"] = run(actual, pol).ret
         base.update({"width": width, "exit": exits, "rebalance": reb, "sim": True})
         return base
 
@@ -440,7 +513,8 @@ def bbpos_bucket(v):
     return _bucket(v, [0.2, 0.8], ["low band", "mid band", "high band"])
 
 
-def aggregate(samples: list[dict], cfg: Config, open_meta: list[dict] | None = None) -> dict:
+def aggregate(samples: list[dict], cfg: Config, open_meta: list[dict] | None = None,
+              with_validation: bool = True) -> dict:
     lam, k = cfg.risk_aversion, cfg.shrinkage_k
     usable = [s for s in samples if not s.get("skip") and s.get("deposits_usd", 0) > 0]
     # range extensions (close + reopen keeping one edge) are steps of one trade, not trades of their own
@@ -451,25 +525,23 @@ def aggregate(samples: list[dict], cfg: Config, open_meta: list[dict] | None = N
     out: dict = {"created": now(), "n": len(valid), "n_sim": len(sims),
                  "provisional": len(sims) < cfg.min_samples, "regimes": {}, "insights": []}
 
-    g_width = _grid_scores(sims, "width", lam)
-    g_exit = _grid_scores(sims, "exit", lam)
-    g_reb = _grid_scores(sims, "rebalance", lam)
     g_hold = [s["hold_ret"] for s in sims]
 
-    groups = {"all": valid}
-    for r in REGIMES:
-        groups[r] = [s for s in valid if s.get("regime") == r]
+    def scores(gs: list[dict], field: str, parent: dict[str, float] | None) -> dict[str, float]:
+        local = _grid_scores(gs, field, lam)
+        if parent is None:
+            return {kk: v for kk, (v, _) in local.items()}
+        res = {}
+        for key, pv in parent.items():
+            ls, n = local.get(key, (None, 0))
+            res[key] = pv if ls is None else (n * ls + k * pv) / (n + k)   # few positions: lean on the parent
+        return res
 
-    for name, grp in groups.items():
+    def rules(grp: list[dict], parent: tuple | None) -> tuple[dict, tuple]:
         gs = [s for s in grp if s.get("sim")]
-        if name == "all":
-            w = {kk: v for kk, (v, _) in g_width.items()}
-            ex = {kk: v for kk, (v, _) in g_exit.items()}
-            rb = {kk: v for kk, (v, _) in g_reb.items()}
-        else:
-            w = _blend(_grid_scores(gs, "width", lam), g_width, k)
-            ex = _blend(_grid_scores(gs, "exit", lam), g_exit, k)
-            rb = _blend(_grid_scores(gs, "rebalance", lam), g_reb, k)
+        w = scores(gs, "width", parent[0] if parent else None)
+        ex = scores(gs, "exit", parent[1] if parent else None)
+        rb = scores(gs, "rebalance", parent[2] if parent else None)
         pnls = [s["pnl_pct"] for s in grp]
         p, aw, al, kelly = _kelly(pnls)
         hours = [s["hours"] for s in grp if s.get("hours")]
@@ -514,7 +586,23 @@ def aggregate(samples: list[dict], cfg: Config, open_meta: list[dict] | None = N
             reg["oor_hours"] = (float(best_rb) if choice == "rebalance" else
                                 _parse_policy_key(best_oor)["oor"] if choice == "exit" and best_oor else None)
             reg["rebalance_curve"] = {kk: round(v * 100, 3) for kk, v in sorted(rb.items(), key=lambda x: float(x[0]))}
-        out["regimes"][name] = reg
+        return reg, (w, ex, rb)
+
+    # hierarchy: all -> market type, all -> pool volatility class -> class x market type
+    reg_all, sc_all = rules(valid, None)
+    out["regimes"]["all"] = reg_all
+    for r in REGIMES:
+        out["regimes"][r], _ = rules([s for s in valid if s.get("regime") == r], sc_all)
+    for vc in VOL_CLASSES:
+        grp_c = [s for s in valid if s.get("vol_class") == vc]
+        if not grp_c:
+            continue
+        reg_c, sc_c = rules(grp_c, sc_all)
+        out["regimes"][f"vol:{vc}"] = reg_c
+        for r in REGIMES:
+            grp_cr = [s for s in grp_c if s.get("regime") == r]
+            if grp_cr:
+                out["regimes"][f"vol:{vc}|{r}"], _ = rules(grp_cr, sc_c)
 
     # entry timing statistics (actual results)
     entry: dict = {}
@@ -556,6 +644,9 @@ def aggregate(samples: list[dict], cfg: Config, open_meta: list[dict] | None = N
 
     out["insights"] = insights(out, sims, g_hold, cfg)
     out["scalps"] = aggregate_scalps(scalps)
+    if with_validation:
+        out["validation"] = validate_rules(samples, cfg, open_meta)
+        out["insights"] += out["validation"].get("insights", [])
     out["range_extensions"] = chain_info
     if chain_info["links"]:
         out["insights"].append(f"{chain_info['links']} range extensions (closed and reopened with the same "
@@ -607,19 +698,32 @@ def insights(p: dict, sims: list[dict], hold: list[float], cfg: Config) -> list[
     return msgs
 
 
-def regime_params(params: dict | None, regime: str, cfg: Config) -> dict:
-    """Parameters for a regime with defaults for anything not learned yet."""
+
+
+def regime_params(params: dict | None, regime: str, cfg: Config, vclass: str | None = None) -> dict:
+    """Rules for this market type and pool type: the most specific group with enough positions
+    (pool type x market type, then pool type, then market type, then everything), with defaults
+    blended in while history is short."""
     d = {
         "width_mult": cfg.default_width_mult, "oor_action": None, "oor_hours": cfg.default_oor_exit_hours,
         "stop_loss_pct": cfg.default_stop_loss_pct, "hold_hours": cfg.default_hold_hours,
-        "win_rate": None, "kelly": None, "n": 0, "learned": False,
+        "win_rate": None, "kelly": None, "n": 0, "learned": False, "group": None,
     }
     if not params:
         return d
     reg = params.get("regimes", {})
-    src = reg.get(regime) if reg.get(regime, {}).get("n", 0) >= 3 else reg.get("all")
+    order = ([f"vol:{vclass}|{regime}", f"vol:{vclass}"] if vclass else []) + [regime, "all"]
+    src, used = None, None
+    for key in order:
+        g = reg.get(key)
+        if g and g.get("n_sim", 0) >= 5:
+            src, used = g, key
+            break
+    if src is None:
+        src, used = reg.get("all"), "all"
     if not src or not src.get("n_sim"):
         return d
+    d["group"] = used
     w = min(1.0, src["n_sim"] / max(cfg.min_samples, 1))  # trust grows with samples
 
     def mix(learned, default):
@@ -637,4 +741,100 @@ def regime_params(params: dict | None, regime: str, cfg: Config) -> dict:
     d["kelly"] = src.get("kelly")
     d["n"] = src.get("n_sim", 0)
     d["learned"] = True
+    # a rule that made recent (unseen) positions worse is not used: back to your habit / the default
+    val = params.get("validation") or {}
+    d["not_used"] = []
+    if (val.get("width") or {}).get("gain_pp", 0) < -0.2:
+        d["width_mult"] = src.get("width_mult_actual") or cfg.default_width_mult
+        d["not_used"].append("range width")
+    if (val.get("exit") or {}).get("gain_pp", 0) < -0.2:
+        d["stop_loss_pct"], d["oor_hours"] = cfg.default_stop_loss_pct, cfg.default_oor_exit_hours
+        if d["oor_action"] == "exit":
+            d["oor_action"] = None
+        d["not_used"].append("stop and exit timing")
+    if (val.get("oor") or {}).get("gain_pp", 0) < -0.2 and d["oor_action"] == "rebalance":
+        d["oor_action"] = None
+        d["not_used"].append("rebalance timing")
     return d
+
+
+# ---------------------------------------------------------------------- validation
+def _nearest(v: float | None, grid: list) -> float | None:
+    vals = [g for g in grid if g is not None]
+    return None if v is None else min(vals, key=lambda g: abs(math.log(g / v)) if v > 0 else abs(g - v))
+
+
+def validate_rules(samples: list[dict], cfg: Config, open_meta: list[dict] | None = None,
+                   train_share: float = 0.7) -> dict:
+    """Out-of-sample check: learn the rules from your OLDER positions only, then apply them to your
+    most RECENT ones (which the rules never saw) and compare with what you actually did.
+    It answers "would following the advice have helped on new trades?", not "does it fit the past?".
+    Gains are measured on the replays (the same model as the rules), so read them together with the
+    model check."""
+    timed = sorted((s for s in samples if s.get("closed")), key=lambda s: s["closed"])
+    usable = [s for s in timed if not s.get("skip") and s.get("deposits_usd", 0) > 0]
+    usable, _ = range_ext.apply(usable, open_meta or [], cfg.chain_gap_minutes, cfg.scalp_max_minutes)
+    sims = [s for s in usable if s.get("sim") and s.get("kind") != "scalp"]
+    scal = [s for s in usable if s.get("kind") == "scalp"]
+    res: dict = {"insights": []}
+    if len(sims) < 20 and len(scal) < 20:
+        res["note"] = "needs at least 20 replayed positions (or 20 scalps)"
+        return res
+    pool_for_cut = sims if len(sims) >= 20 else scal
+    cut_t = pool_for_cut[int(len(pool_for_cut) * train_share) - 1]["closed"]
+    train = [s for s in timed if s["closed"] <= cut_t]
+    p_train = aggregate(train, cfg, open_meta, with_validation=False)
+    res["cut"] = cut_t
+
+    test = [s for s in sims if s["closed"] > cut_t]
+    if len(sims) >= 20 and test:
+        res["test_n"], res["train_n"] = len(test), len(sims) - len(test)
+        diffs: dict[str, list[float]] = {"width": [], "exit": [], "oor": []}
+        for s in test:
+            rp = regime_params(p_train, s.get("regime") or "unknown", cfg, s.get("vol_class"))
+            if not rp["learned"]:
+                continue
+            base_ret = s["hold_ret"]
+            key_w = f"{_nearest(rp['width_mult'], WIDTH_MULTS):g}"
+            if key_w in (s.get("width") or {}):
+                diffs["width"].append(s["width"][key_w] - base_ret)
+            sl = _nearest(rp["stop_loss_pct"] / 100, SL_GRID)
+            oor = _nearest(rp["oor_hours"], OOR_GRID) if rp.get("oor_action") == "exit" else None
+            key_e = Policy(oor_exit_h=oor, stop_loss=sl).key()
+            if key_e in (s.get("exit") or {}):
+                diffs["exit"].append(s["exit"][key_e] - base_ret)
+            if rp.get("oor_action") == "rebalance":
+                key_r = f"{_nearest(rp['oor_hours'], RB_GRID):g}"
+                if key_r in (s.get("rebalance") or {}):
+                    diffs["oor"].append(s["rebalance"][key_r] - base_ret)
+        names = {"width": "suggested range width", "exit": "stop-loss and out-of-range exit",
+                 "oor": "rebalancing when out of range"}
+        for kname, d in diffs.items():
+            if len(d) < 5:
+                continue
+            gain = (mean(d) or 0) * 100
+            better = sum(x > 0.0005 for x in d) / len(d)
+            worse = sum(x < -0.0005 for x in d) / len(d)
+            res[kname] = {"n": len(d), "gain_pp": gain, "improved": better, "worsened": worse}
+            verdict = "helped" if gain > 0.2 else "hurt" if gain < -0.2 else "made little difference"
+            res["insights"].append(
+                f"Out-of-sample check, {names[kname]}: on your {len(d)} most recent positions (not used for "
+                f"learning) it {verdict}: {gain:+.2f} pts per position, better in {better * 100:.0f}%, "
+                f"worse in {worse * 100:.0f}%." + (" So this rule is not used: the advisor keeps your usual "
+                                                    "approach / the default." if gain < -0.2 else ""))
+
+    test_sc = [s for s in scal if s["closed"] > cut_t]
+    sp = p_train.get("scalps") or {}
+    vol = (sp.get("dims") or {}).get("volume", {})
+    good = {b for b, st in vol.items() if st["n"] >= 3 and (st["avg_pnl_pct"] or 0) > 0}
+    bad = {b for b, st in vol.items() if st["n"] >= 3 and (st["avg_pnl_pct"] or 0) <= 0}
+    if test_sc and good and bad:
+        from .scalps import DIMENSIONS
+        g = [s["pnl_pct"] for s in test_sc if DIMENSIONS["volume"][1](s) in good]
+        b = [s["pnl_pct"] for s in test_sc if DIMENSIONS["volume"][1](s) in bad]
+        if len(g) >= 3 and len(b) >= 3:
+            res["scalp_volume"] = {"good_n": len(g), "good_avg": mean(g), "bad_n": len(b), "bad_avg": mean(b)}
+            res["insights"].append(
+                f"Out-of-sample check, scalps: on your recent scalps, those in volume levels your older "
+                f"scalps said to take averaged {mean(g):+.2f}% ({len(g)}), the ones to skip {mean(b):+.2f}% ({len(b)}).")
+    return res

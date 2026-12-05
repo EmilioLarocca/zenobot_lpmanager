@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from .config import Config
 from .indicators import Snapshot, snapshot
-from .learner import bbpos_bucket, pool_from_portfolio, regime_params, rsi_bucket
+from .learner import bbpos_bucket, pool_from_portfolio, regime_params, rsi_bucket, vol_class
 from .model import RangeModel, bins_for, range_from_width
 from .net import ApiError
 from .sources import SOL_MINT, TF_SEC, Candle, Meteora, PoolInfo, Position, PriceFeed
@@ -145,7 +145,8 @@ class Advisor:
         cfg = self.cfg
         tf_sec = TF_SEC[cfg.timeframe]
         price = pool.current_price or pos.active_price or snap.price
-        rp = regime_params(params, snap.regime, cfg)
+        vc = vol_class(snap.sigma_pct, tf_sec)
+        rp = regime_params(params, snap.regime, cfg, vc)
         a = Advice(pos.address, pool.address, pool.label, "HOLD", 0)
         if pos.min_price <= 0 or price <= 0:
             a.action, a.urgency = "CHECK", 1
@@ -162,8 +163,8 @@ class Advisor:
         if rec:
             cur_mult = m.log_width / (2 * rec["sigma_h_pct"] / 100) if rec["sigma_h_pct"] else None
         pnl = pos.pnl_pct
-        # stops are learned in the pool's quote token; for SOL pairs compare against PnL in SOL
-        sol_quoted = pool.mint_y == SOL_MINT and pos.pnl_sol_pct is not None
+        # stops are learned in the unit set by measure_in: USD (Meteora's P&L) or the quote token
+        sol_quoted = cfg.measure_in == "quote" and pool.mint_y == SOL_MINT and pos.pnl_sol_pct is not None
         stop_pnl = pos.pnl_sol_pct if sol_quoted else pnl
         stop_unit = " (in SOL)" if sol_quoted else ""
         peak = self.store.pnl_peak(pos.address)
@@ -178,7 +179,8 @@ class Advisor:
             "width_mult": cur_mult, "regime": snap.regime, "rsi": snap.rsi, "adx": snap.adx, "atr_pct": snap.atr_pct,
             "change_1h_pct": snap.change_1h_pct, "change_24h_pct": snap.change_24h_pct,
             "pool_fee_tvl_24h_pct": pool.fee_tvl_24h_pct, "pool_tvl": pool.tvl, "price_src": src,
-            "pnl_peak_pct": peak, "learned": rp["learned"], "samples": rp["n"],
+            "pnl_peak_pct": peak, "learned": rp["learned"], "samples": rp["n"], "group": rp.get("group"),
+            "not_used": rp.get("not_used"),
             "stop_loss_pct": rp["stop_loss_pct"], "oor_limit_hours": rp["oor_hours"], "oor_action": rp["oor_action"],
         }
         a.rec = rec
@@ -279,7 +281,7 @@ class Advisor:
         cfg = self.cfg
         pool = self.met.pool(pool_address)
         snap, cs, src = self._snap(pool)
-        rp = regime_params(params, snap.regime, cfg)
+        rp = regime_params(params, snap.regime, cfg, vol_class(snap.sigma_pct, TF_SEC[cfg.timeframe]))
         price = pool.current_price or snap.price
         a = Advice("(new)", pool.address, pool.label, "ENTER", 0)
         a.rec = recommend_range(price, snap, rp, pool, cfg)
@@ -287,7 +289,8 @@ class Advisor:
                      "bb_pos": snap.bb_pos, "change_1h_pct": snap.change_1h_pct, "change_24h_pct": snap.change_24h_pct,
                      "pool_fee_tvl_24h_pct": pool.fee_tvl_24h_pct, "pool_tvl": pool.tvl, "volume_24h": pool.volume_24h,
                      "dynamic_fee_pct": pool.dynamic_fee_pct, "bin_step": pool.bin_step, "price_src": src,
-                     "learned": rp["learned"], "samples": rp["n"], "stop_loss_pct": rp["stop_loss_pct"],
+                     "learned": rp["learned"], "samples": rp["n"], "group": rp.get("group"),
+                     "stop_loss_pct": rp["stop_loss_pct"],
                      "oor_limit_hours": rp["oor_hours"], "oor_action": rp["oor_action"]}
         score = 0
         r = snap.rsi

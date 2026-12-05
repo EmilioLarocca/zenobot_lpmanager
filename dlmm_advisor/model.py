@@ -115,12 +115,45 @@ class SimResult:
         return asdict(self)
 
 
+@dataclass
+class VolumeFees:
+    """Fees earned candle by candle from the volume actually traded while in range.
+
+    fee_i = coef * volume_i * share(L) / share(L0)
+    share(L) = L / (L + b): your part of the active bin, where L is your liquidity per bin (USD) and
+    b the other providers' liquidity per bin (fitted per pool from your positions; None means fees
+    simply proportional to L, 0 means you own the bin). `coef` is calibrated so the replay of the
+    real position earns exactly the fees it really earned, so the volume unit does not matter.
+    """
+    vol: list[float]
+    coef: float
+    dep: float
+    n0: int
+    b: float | None
+
+    def ratio(self, val: float, n: int) -> float:
+        L, L0 = val * self.dep / max(n, 1), self.dep / max(self.n0, 1)
+        if L0 <= 0:
+            return 1.0
+        if self.b is None:
+            return L / L0
+        if self.b <= 0:
+            return 1.0
+        return (L / (L + self.b)) / (L0 / (L0 + self.b))
+
+    def fee(self, i: int, val: float, n: int) -> float:
+        return self.coef * self.vol[i] * self.ratio(val, n)
+
+
 def simulate(cs: list[Candle], start: int, end: int, model: RangeModel, fee_rate: float,
-             policy: Policy, tf_h: float) -> SimResult:
+             policy: Policy, tf_h: float, fees_model: VolumeFees | None = None,
+             usd: list[float] | None = None) -> SimResult:
     """Walk the price path from candle `start` (entry) to `end` (inclusive) and apply the policy.
 
     `model` must already be normalised so that model.value(cs[start].c) == 1.
-    `fee_rate` = fraction of current position value earned per in-range hour.
+    Fees: `fees_model` (volume-based) when given, else `fee_rate` = fraction of position value per
+    in-range hour. `usd`: quote-token USD price per candle (e.g. SOL/USD) to measure in USD; stops
+    then trigger on USD value, and after an early exit the proceeds stay in the quote token.
     """
     m = model
     fees = fee_units = inrange_h = oor = 0.0
@@ -129,6 +162,7 @@ def simulate(cs: list[Candle], start: int, end: int, model: RangeModel, fee_rate
     reason = "end"
     t_exit = cs[start].t
     hours = 0.0
+    q0 = usd[start] if usd and usd[start] > 0 else None
     for i in range(start + 1, end + 1):
         p = cs[i].c
         if p <= 0:
@@ -137,19 +171,25 @@ def simulate(cs: list[Candle], start: int, end: int, model: RangeModel, fee_rate
         t_exit = cs[i].t
         val = m.value(p)
         if m.in_range(p):
-            fees += fee_rate * val * tf_h
-            fee_units += val * tf_h
+            if fees_model is not None:
+                fees += fees_model.fee(i, val, m.n)
+                fee_units += fees_model.vol[i]
+            else:
+                fees += fee_rate * val * tf_h
+                fee_units += val * tf_h
             inrange_h += tf_h
             oor = 0.0
         else:
             oor += tf_h
         eq = val + fees
-        peak = max(peak, eq)
-        max_dd = max(max_dd, 1 - eq / peak)
-        if policy.stop_loss is not None and eq - 1 <= -policy.stop_loss:
+        q = usd[i] / q0 if q0 and usd[i] > 0 else 1.0
+        eq_m = eq * q                      # equity in the unit we measure (USD or quote)
+        peak = max(peak, eq_m)
+        max_dd = max(max_dd, 1 - eq_m / peak)
+        if policy.stop_loss is not None and eq_m - 1 <= -policy.stop_loss:
             reason = "stop_loss"
             break
-        if policy.take_profit is not None and eq - 1 >= policy.take_profit:
+        if policy.take_profit is not None and eq_m - 1 >= policy.take_profit:
             reason = "take_profit"
             break
         if not m.in_range(p):
@@ -161,7 +201,35 @@ def simulate(cs: list[Candle], start: int, end: int, model: RangeModel, fee_rate
             if policy.oor_exit_h is not None and oor >= policy.oor_exit_h:
                 reason = "out_of_range"
                 break
-    return SimResult(eq - 1, reason, hours, inrange_h, reb, max_dd, t_exit, fee_units, fees)
+    q_end = usd[end] / q0 if q0 and usd[end] > 0 else 1.0
+    return SimResult(eq * q_end - 1, reason, hours, inrange_h, reb, max_dd, t_exit, fee_units, fees)
+
+
+def fit_saturation(points: list[tuple[float, float]]) -> tuple[float | None, bool]:
+    """Fit share = L/(L+b) from (L, g) pairs of one pool: L = your USD per bin, g = fees per unit of
+    in-range volume. Returns (b, fitted). b=None means fees proportional to L (no saturation).
+    Needs >= 4 positions whose liquidity per bin differs at least 2x."""
+    pts = [(L, g) for L, g in points if L > 0 and g > 0]
+    if len(pts) < 4:
+        return None, False
+    lo, hi = min(L for L, _ in pts), max(L for L, _ in pts)
+    if hi / lo < 2:
+        return None, False
+    cands: list[float | None] = [None, 0.0] + [lo / 20 * (hi * 20 / (lo / 20)) ** (k / 40) for k in range(41)]
+    best, best_sse = None, float("inf")
+    for b in cands:
+        if b is None:
+            shares = [math.log(L) for L, _ in pts]
+        elif b == 0:
+            shares = [0.0 for _ in pts]
+        else:
+            shares = [math.log(L / (L + b)) for L, _ in pts]
+        r = [math.log(g) - sh for (L, g), sh in zip(pts, shares)]
+        mu = sum(r) / len(r)
+        sse = sum((x - mu) ** 2 for x in r)
+        if sse < best_sse - 1e-12:
+            best, best_sse = b, sse
+    return best, True
 
 
 def hodl_return(model: RangeModel, p0: float, p1: float) -> float:

@@ -13,6 +13,19 @@ def _b(s: str, html: bool) -> str:
     return f"<b>{esc(s)}</b>" if html else s
 
 
+def group_label(g: str | None) -> str:
+    """' (high-volatility pools, ranging market)' for a rules group key like 'vol:high|range'."""
+    if not g or g == "all":
+        return ""
+    vol, _, reg = g.partition("|") if g.startswith("vol:") else ("", "", g)
+    parts = []
+    if vol:
+        parts.append({"low": "calm pools", "mid": "medium-volatility pools", "high": "high-volatility pools"}[vol[4:]])
+    if reg:
+        parts.append({"range": "ranging market", "trend_up": "uptrend", "trend_down": "downtrend"}.get(reg, reg))
+    return " in " + ", ".join(parts) if parts else ""
+
+
 def advice_text(a: Advice, html: bool = False) -> str:
     e = esc if html else str
     head = f"{ICON.get(a.action, '')} {a.action} · {a.pool_name}"
@@ -34,8 +47,11 @@ def advice_text(a: Advice, html: bool = False) -> str:
             lines.append("• " + e(r["bins_note"]))
     m = a.metrics
     if m.get("learned") is not None:
-        src = f"learned from {m.get('samples', 0)} closed positions" if m.get("learned") else "defaults (still learning)"
+        src = (f"learned from {m.get('samples', 0)} closed positions{group_label(m.get('group'))}"
+               if m.get("learned") else "defaults (still learning)")
         lines.append(e(f"Rules: {src}; prices via {m.get('price_src', '?')}"))
+        if m.get("not_used"):
+            lines.append(e("Not applied (failed the out-of-sample check): " + ", ".join(m["not_used"])))
     return "\n".join(lines)
 
 
@@ -71,8 +87,9 @@ def params_text(p: dict | None, html: bool = False) -> str:
     lines = [_b(f"Learned from {p['n_sim']} replayed / {p['n']} closed positions", html)
              + (" (provisional)" if p.get("provisional") else "")]
     for name, r in p.get("regimes", {}).items():
-        if not r.get("n"):
+        if not r.get("n") or ("|" in name and r.get("n_sim", 0) < 5):
             continue
+        name = name if name == "all" else group_label(name)[4:]
         sl = r.get("stop_loss_pct")
         lines.append(e(
             f"[{name}] n={r['n']} win {r['win_rate'] * 100:.0f}% avg {fmt_pct(r.get('avg_pnl_pct'))} "
