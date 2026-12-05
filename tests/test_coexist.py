@@ -133,3 +133,29 @@ class TestWholeRunJupiterBudget(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestJupiterOverIPv6(unittest.TestCase):
+    def test_ipv6_adapter_mounted_and_falls_back(self):
+        import requests
+        from dlmm_advisor.net import SourceAddressAdapter
+        h = Http({"api.jup.ag"}, rpm={"api.jup.ag": 6000}, ipv6_hosts={"api.jup.ag": "::"})
+        self.assertIsInstance(h.s.get_adapter("https://api.jup.ag/x"), SourceAddressAdapter)
+        self.assertNotIsInstance(h.s.get_adapter("https://dlmm.datapi.meteora.ag/x"), SourceAddressAdapter)
+        calls = []
+
+        def fake(method, url, **kw):
+            calls.append(type(h.s.get_adapter(url)).__name__)
+            if len(calls) == 1:
+                raise requests.ConnectionError("Network is unreachable")
+            return Resp(200, {"ok": 1})
+        h.s.request = fake
+        self.assertEqual(h.get("https://api.jup.ag/x"), {"ok": 1})
+        self.assertEqual(calls, ["SourceAddressAdapter", "HTTPAdapter"])   # IPv6 tried, then IPv4
+        self.assertIs(h.ipv6["api.jup.ag"], False)
+
+    def test_ipv6_success_is_recorded(self):
+        h = Http({"api.jup.ag"}, rpm={"api.jup.ag": 6000}, ipv6_hosts={"api.jup.ag": "::"})
+        h.s.request = mock.Mock(return_value=Resp(200, {"ok": 1}))
+        h.get("https://api.jup.ag/x")
+        self.assertIs(h.ipv6["api.jup.ag"], True)

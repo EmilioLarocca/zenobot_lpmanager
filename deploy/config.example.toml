@@ -16,6 +16,8 @@ meteora_base = "https://dlmm.datapi.meteora.ag"
 # the APIs' limits so it can never get the IP rate-limited and starve the alert bot.
 jup_rpm = 6                 # Jupiter calls per minute (hard max 12; zenobot uses up to 20/min of charts)
 jup_penalty_minutes = 15    # after ANY 429 from Jupiter, stop calling it for this long (Meteora is used instead)
+jup_ipv6 = true             # call Jupiter over the server's IPv6 = a different IP than zenobot (IPv4).
+                            # Falls back to IPv4 automatically if IPv6 doesn't work; `doctor` shows which.
 meteora_rpm = 120           # Meteora calls per minute (zenobot uses up to 300/min; Meteora allows ~1800/min)
 
 [strategy]

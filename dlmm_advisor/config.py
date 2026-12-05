@@ -36,6 +36,8 @@ class Config:
     jup_rpm: float = 6.0       # Jupiter calls/minute (shared server IP with the alert bot: keep low)
     meteora_rpm: float = 120.0  # Meteora calls/minute (zenobot budgets 300/min; Meteora allows ~1800/min)
     jup_penalty_minutes: float = 15.0  # pause Jupiter this long after any 429
+    jup_ipv6: bool = True      # call Jupiter over IPv6 = a different IP than zenobot (falls back to IPv4)
+    jup_ipv6_source: str = "::"  # "::" = server's default IPv6; or a specific address of your /64
     # strategy
     bankroll_usd: float = 0.0
     max_position_pct: float = 25.0

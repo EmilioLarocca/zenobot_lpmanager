@@ -48,7 +48,17 @@ class TestE2E(unittest.TestCase):
         self.assertLessEqual(len(self.app.http.calls) - n, 2)
 
     def test_meteora_window_adapts(self):
-        self.assertLessEqual(self.app.met._span["5m"] // 300, WORLD.max_candles)
+        from dlmm_advisor.learner import NATIVES
+        from dlmm_advisor.sources import Meteora
+        w = World()
+        w.max_candles = 40                      # stricter than our 70-candle target: must adapt
+        app = make_app(tempfile.mkdtemp())
+        app.http = FakeHttp(w)
+        app.learner.met = Meteora(app.http, "https://dlmm.datapi.meteora.ag")
+        p = app.learn()
+        self.assertGreater(p["n_sim"], p["n"] * 0.8)
+        for nat, span in app.learner.met._span.items():
+            self.assertLessEqual(span // dict(NATIVES)[nat], 40)
 
     def test_report(self):
         adv = self.app.analyze()

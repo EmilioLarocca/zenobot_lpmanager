@@ -96,6 +96,13 @@ def doctor(app) -> int:
     if os.path.isdir("/opt/zenobot_alerts"):
         _ok("zenobot_alerts detected in /opt/zenobot_alerts: not touched by this tool "
             "(the service refuses to start if its Telegram token equals zenobot's)")
+    jh = [h for h in app.http.ipv6] if hasattr(app.http, "ipv6") else []
+    for h in jh:
+        st = app.http.ipv6[h]
+        if st:
+            _ok(f"{h} reached over IPv6: Jupiter sees a different IP than zenobot (IPv4)")
+        elif st is False:
+            _warn(f"{h} not reachable over IPv6: using IPv4, the same IP as zenobot (budget still protects it)")
     _ok(f"Jupiter budget {cfg.jup_rpm:g}/min (pauses {cfg.jup_penalty_minutes:g} min after any 429), "
         f"Meteora {cfg.meteora_rpm:g}/min, no inbound ports")
     _ok(f"calls made by this check: {dict(app.http.stats)}")

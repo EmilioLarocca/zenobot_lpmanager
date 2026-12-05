@@ -34,7 +34,8 @@ class App:
             cfg.allowed_hosts - {"api.telegram.org"},
             rpm={jup_host: cfg.jup_rpm, met_host: cfg.meteora_rpm},
             penalty_s={jup_host: cfg.jup_penalty_minutes * 60, met_host: 300},
-            extra_headers=headers)
+            extra_headers=headers,
+            ipv6_hosts={jup_host: cfg.jup_ipv6_source} if cfg.jup_ipv6 else None)
         self.met = Meteora(self.http, cfg.meteora_base)
         self.jup = Jupiter(self.http, cfg.jup_base)
         self.feed = PriceFeed(self.jup, self.met, cfg.price_source, cfg.history_price_source,

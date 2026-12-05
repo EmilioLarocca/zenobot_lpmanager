@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from . import __version__
 
@@ -30,6 +31,20 @@ class RateLimited(ApiError):
 BROWSER_UA = "Mozilla/5.0 (compatible; dlmm-advisor)"
 
 
+class SourceAddressAdapter(HTTPAdapter):
+    """Binds outgoing sockets to an IPv6 source address. Binding "::" makes every IPv4 attempt fail
+    locally, so the connection can only go out over IPv6: the server's IPv6 address, not the IPv4
+    address that zenobot's Docker container uses."""
+
+    def __init__(self, source: str = "::", **kw):
+        self._src = (source, 0)
+        super().__init__(**kw)
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["source_address"] = self._src
+        super().init_poolmanager(*args, **kwargs)
+
+
 class Http:
     """Outbound-only, deliberately polite HTTP client.
 
@@ -42,7 +57,8 @@ class Http:
 
     def __init__(self, allowed_hosts: set[str], rpm: dict[str, float] | None = None, default_rpm: float = 30,
                  penalty_s: dict[str, float] | None = None, timeout: float = 20.0,
-                 extra_headers: dict[str, dict[str, str]] | None = None):
+                 extra_headers: dict[str, dict[str, str]] | None = None,
+                 ipv6_hosts: dict[str, str] | None = None):
         self.allowed = set(allowed_hosts)
         self.rpm = rpm or {}
         self.default_rpm = default_rpm
@@ -56,6 +72,20 @@ class Http:
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, Any]] = {}
         self.stats: dict[str, int] = {}
+        # host -> True (working over IPv6) / False (fell back to IPv4) / None (not tried yet)
+        self.ipv6: dict[str, bool | None] = {}
+        for host, src in (ipv6_hosts or {}).items():
+            self.s.mount(f"https://{host}/", SourceAddressAdapter(src or "::"))
+            self.ipv6[host] = None
+
+    def _ipv6_fallback(self, host: str, err: Exception) -> bool:
+        """IPv6 did not work for this host: switch it to the normal (IPv4) path once."""
+        if self.ipv6.get(host) is None:
+            self.ipv6[host] = False
+            self.s.mount(f"https://{host}/", HTTPAdapter())
+            log.warning("%s is not reachable over IPv6 (%s): using IPv4 (shared with zenobot)", host, err)
+            return True
+        return False
 
     def _check(self, url: str) -> str:
         p = urlparse(url)
@@ -101,12 +131,23 @@ class Http:
             try:
                 r = self.s.request(method, url, params=params, json=json_body, headers=headers,
                                    timeout=timeout or self.timeout)
+            except requests.ConnectionError as e:
+                if self._ipv6_fallback(host, e):
+                    continue
+                last_err = e
+                log.debug("network error on %s (attempt %d): %s", host, attempt + 1, e)
+                time.sleep(delay)
+                delay *= 2
+                continue
             except requests.RequestException as e:
                 last_err = e
                 log.debug("network error on %s (attempt %d): %s", host, attempt + 1, e)
                 time.sleep(delay)
                 delay *= 2
                 continue
+            if self.ipv6.get(host) is None:
+                self.ipv6[host] = True
+                log.info("%s reached over IPv6 (separate address from zenobot's IPv4)", host)
             if r.status_code == 429:
                 ra = r.headers.get("Retry-After")
                 self._penalize(host, float(ra) if ra and ra.replace(".", "").isdigit() else None)

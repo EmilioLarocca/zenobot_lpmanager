@@ -16,7 +16,6 @@ import json
 import logging
 import math
 import time
-from bisect import bisect_left, bisect_right
 from collections import defaultdict
 
 from .config import Config
@@ -24,7 +23,7 @@ from .indicators import snapshot
 from .model import Policy, RangeModel, bins_for, range_from_width, simulate
 from .net import ApiError
 from .sources import (SOL_MINT, STABLE_MINTS, TF_SEC, Candle, Meteora, PoolInfo, Position, PriceFeed,
-                      pick_history_tf, resample)
+                      pick_history_tf)
 from .store import Store
 from .util import clamp, mean, median, now, stdev, to_float
 
@@ -49,40 +48,64 @@ def pool_from_portfolio(item: dict) -> PoolInfo:
     )
 
 
+# Meteora caps each OHLCV request (~72 candles at 5m). To keep learning fast we pick, per position,
+# the candle size that covers its whole life in about one request, and read entry indicators from
+# 30m candles (72 x 30m = 36h before entry, also about one request).
+NATIVES = [("5m", 300), ("30m", 1800), ("1h", 3600), ("4h", 14400), ("24h", 86400)]
+PATH_TARGET = 70
+PRE_NATIVE, PRE_SEC, PRE_N = "30m", 1800, 72
+
+
+def path_native(duration_s: int) -> tuple[str, int]:
+    for nat, sec in NATIVES:
+        if duration_s / sec <= PATH_TARGET:
+            return nat, sec
+    return NATIVES[-1]
+
+
 class PoolHistory:
-    """Meteora pool candles for one pool, fetched ONCE per learning pass for the union of all the
-    windows its positions need (rebalance chains overlap a lot), then sliced per position.
-    5m candles when available, 30m as a fallback for old periods."""
+    """Meteora pool candles for one pool: everything its positions need is requested once (windows
+    of the same candle size are merged, rebalance chains overlap a lot), then sliced per position."""
 
-    def __init__(self, met: Meteora, pool: str, windows: list[tuple[int, int]]):
-        self.data: dict[int, list[Candle]] = {300: [], 1800: []}
-        for s, e in _merge(windows, gap=6 * 3600):
-            got = False
-            for native, sec in (("5m", 300), ("30m", 1800)):
-                try:
-                    cs = met.ohlcv(pool, native, s, e)
-                except ApiError as err:
-                    log.debug("ohlcv %s %s failed: %s", pool[:6], native, err)
-                    cs = []
-                if cs:
-                    self.data[sec] += [c for c in cs if c.c > 0]
-                    got = True
-                    break
-            if not got:
-                log.debug("no Meteora candles for %s in %d..%d", pool[:6], s, e)
-        for sec in self.data:
-            self.data[sec].sort(key=lambda c: c.t)
+    def __init__(self, met: Meteora, pool: str, wanted: list[tuple[str, int, int]]):
+        self.met, self.pool = met, pool
+        self.data: dict[int, dict[int, Candle]] = defaultdict(dict)
+        by: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for nat, s, e in wanted:
+            by[nat].append((s, e))
+        for nat, wins in by.items():
+            sec = dict(NATIVES)[nat]
+            for s, e in _merge(wins, gap=12 * sec):
+                self.fetch(nat, s, e)
 
-    def get(self, start: int, end: int) -> tuple[list[Candle], int]:
-        """Candles in [start, end] at the finest native resolution that covers the window."""
-        for sec in (300, 1800):
-            cs = self.data[sec]
-            ts = [c.t for c in cs]
-            i, j = bisect_left(ts, start), bisect_right(ts, end)
-            sl = cs[i:j]
-            if len(sl) >= max(3, 0.2 * (end - start) / sec):  # illiquid pools skip empty candles
-                return sl, sec
-        return [], 0
+    def fetch(self, nat: str, start: int, end: int) -> None:
+        sec = dict(NATIVES)[nat]
+        try:
+            for c in self.met.ohlcv(self.pool, nat, start, end):
+                if c.c > 0:
+                    self.data[sec][c.t] = c
+        except ApiError as err:
+            log.debug("ohlcv %s %s failed: %s", self.pool[:6], nat, err)
+
+    def get(self, start: int, end: int, sec: int) -> list[Candle]:
+        d = self.data.get(sec) or {}
+        sl = [d[t] for t in sorted(d) if start <= t <= end]
+        # illiquid pools skip empty candles: accept partial coverage
+        return sl if len(sl) >= max(3, 0.2 * (end - start) / sec) else []
+
+    def path(self, created: int, closed: int) -> tuple[list[Candle], str, int]:
+        """Price path at the planned size; if Meteora has nothing there, try the next coarser sizes."""
+        nat, sec = path_native(closed - created)
+        cs = self.get(created - sec, closed, sec)
+        if cs:
+            return cs, nat, sec
+        i = [n for n, _ in NATIVES].index(nat)
+        for nat2, sec2 in NATIVES[i + 1:i + 3]:
+            self.fetch(nat2, created - sec2, closed)
+            cs = self.get(created - sec2, closed, sec2)
+            if cs:
+                return cs, nat2, sec2
+        return [], nat, sec
 
 
 def _merge(windows: list[tuple[int, int]], gap: int) -> list[tuple[int, int]]:
@@ -112,7 +135,8 @@ class Learner:
             return 0
         total = len(pools)
         changed = 0
-        t0 = time.time()
+        t0 = last_log = time.time()
+        log.info("learning: %d pools with closed positions in the last %d days", total, self.cfg.learn_days_back)
         for n, item in enumerate(pools, 1):
             addr = item.get("poolAddress")
             if not addr:
@@ -137,9 +161,12 @@ class Learner:
                 for p in todo:
                     if not (p.created and p.closed):
                         self._fill_times(p)
-                pre_s = PRE_CANDLES * TF_SEC[self.cfg.timeframe]
-                windows = [(p.created - pre_s, p.closed) for p in todo if p.created and p.closed]
-                hist = PoolHistory(self.met, addr, windows) if windows else None
+                wanted = []
+                for p in todo:
+                    if p.created and p.closed:
+                        nat, sec = path_native(p.closed - p.created)
+                        wanted += [(PRE_NATIVE, p.created - PRE_N * PRE_SEC, p.created), (nat, p.created - sec, p.closed)]
+                hist = PoolHistory(self.met, addr, wanted) if wanted else None
                 for pos in todo:
                     try:
                         s = self.build_sample(pool, pos, hist)
@@ -154,7 +181,8 @@ class Learner:
                     added += 1
             if complete:
                 self.store.set(sig_key, sig)
-            if changed % 25 == 0:
+            if changed % 10 == 0 or time.time() - last_log > 60:
+                last_log = time.time()
                 log.info("learning: pool %d/%d, %d new closed positions so far (%.0f min)",
                          n, total, added, (time.time() - t0) / 60)
         log.info("learning: %d pools checked (%d changed), %d new closed positions", total, changed, added)
@@ -201,10 +229,7 @@ class Learner:
         tf_live = cfg.timeframe
         live_sec = TF_SEC[tf_live]
         if hist is not None:
-            pre, native = hist.get(pos.created - PRE_CANDLES * live_sec, pos.created)
-            snap_sec = native
-            if native and live_sec > native and live_sec % native == 0:
-                pre, snap_sec = resample(pre, live_sec), live_sec
+            pre, snap_sec = hist.get(pos.created - PRE_N * PRE_SEC, pos.created, PRE_SEC), PRE_SEC
             src = "meteora"
         else:
             pre, src = self.feed.candles(pool, tf_live, PRE_CANDLES, end=pos.created)
@@ -219,18 +244,15 @@ class Learner:
         base["entry_tf_sec"] = snap_sec
 
         # price path during the position's life
-        tf_h = pick_history_tf(duration, 800)
         if hist is not None:
-            cs, native = hist.get(pos.created - 1800, pos.closed)
-            if native and TF_SEC[tf_h] > native:
-                cs = resample(cs, TF_SEC[tf_h])
-            elif native:
-                tf_h = "5m" if native == 300 else "30m"
+            cs, tf_h, path_sec = hist.path(pos.created, pos.closed)
         else:
+            tf_h = pick_history_tf(duration, 800)
+            path_sec = TF_SEC[tf_h]
             cs, src = self.feed.candles_between(pool, tf_h, pos.created, pos.closed)
         base["path_tf"], base["path_src"] = tf_h, src
         cs = [c for c in cs if c.c > 0]
-        if len(cs) < 3 or duration < 2 * TF_SEC[tf_h]:
+        if len(cs) < 3 or duration < 2 * path_sec:
             base["skip"] = "too short or no price data"
             return base
         s_idx = max(i for i, c in enumerate(cs) if c.t <= pos.created) if cs[0].t <= pos.created else 0
@@ -238,7 +260,7 @@ class Learner:
         if e_idx - s_idx < 2:
             base["skip"] = "too few candles"
             return base
-        tfh = TF_SEC[tf_h] / 3600
+        tfh = path_sec / 3600
         p0, p1 = cs[s_idx].c, cs[e_idx].c
         mid = math.sqrt(pos.min_price * pos.max_price)
         if not (mid / 4 <= p0 <= mid * 4):
