@@ -83,6 +83,32 @@ def doctor(app) -> int:
             fails += 1
             _bad(f"{e}")
 
+    if cfg.read_shapes and app.learner.shapes is not None:
+        print("Solana RPC (liquidity shapes)")
+        try:
+            d = app.learner.shapes.http.post(cfg.rpc_url, {"jsonrpc": "2.0", "id": 1, "method": "getSlot"})
+            _ok(f"reachable, slot {d.get('result')}")
+            checked = False
+            for w in cfg.wallets:
+                for item in app.met.closed_portfolio(w, 7)[:3]:
+                    for pos in app.met.positions(item["poolAddress"], w, "closed")[:2]:
+                        dec = app.learner._read_shape(pos, app.met)
+                        if dec:
+                            _ok(f"shape read from a recent position: {dec['shape']} ({dec['ix']}), bins "
+                                f"{dec['lower_bin']}..{dec['upper_bin']} = position {pos.lower_bin}..{pos.upper_bin}")
+                            checked = True
+                            break
+                    if checked:
+                        break
+                if checked:
+                    break
+            if not checked:
+                _warn("no recent closed position's shape could be read (no positions in 7 days, or the "
+                      "instruction format differs: replays will assume Spot)")
+        except ApiError as e:
+            fails += 1
+            _bad(f"{e}")
+
     if app.tg:
         print("Telegram")
         try:

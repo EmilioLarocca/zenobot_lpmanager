@@ -91,6 +91,8 @@ class Position:
     fees_claimed_usd: float = 0.0
     dep_x: float = 0.0
     dep_y: float = 0.0
+    dep_x_usd: float = 0.0
+    dep_y_usd: float = 0.0
     balance_usd: float = 0.0
     unclaimed_fee_usd: float = 0.0
     fee_per_tvl_24h: float = 0.0
@@ -142,6 +144,8 @@ def parse_position(pool: str, d: dict) -> Position:
         fees_claimed_usd=to_float((fees.get("total") or {}).get("usd")),
         dep_x=_tok_amt(dep.get("tokenX")),
         dep_y=_tok_amt(dep.get("tokenY")),
+        dep_x_usd=_tok_usd(dep.get("tokenX")),
+        dep_y_usd=_tok_usd(dep.get("tokenY")),
         balance_usd=to_float(un.get("balances")) if un else 0.0,
         unclaimed_fee_usd=unclaimed,
         fee_per_tvl_24h=to_float(d.get("feePerTvl24h")),

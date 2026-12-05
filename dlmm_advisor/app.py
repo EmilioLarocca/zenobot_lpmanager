@@ -16,6 +16,7 @@ from .notify import Telegram, TokenConflict
 from . import chains as range_ext
 from .report import advice_text, closed_card, digest_text, extension_card, params_text
 from .scalps import scalps_text
+from .shapes import ShapeReader
 from .sources import Jupiter, Meteora, PriceFeed, SolUsd
 from .store import Store
 from .util import esc, mask, now
@@ -49,6 +50,10 @@ class App:
         self.learner = Learner(cfg, self.met_learn, self.feed, self.store)
         self.learner.met_live = self.met
         self.learner.solusd = SolUsd(self.met_learn, self.store)
+        if cfg.read_shapes:
+            rpc_host = urlparse(cfg.rpc_url).hostname
+            self.http_rpc = http or Http({rpc_host}, rpm={rpc_host: cfg.rpc_rpm}, penalty_s={rpc_host: 120})
+            self.learner.shapes = ShapeReader(self.http_rpc, cfg.rpc_url)
         self.advisor = Advisor(cfg, self.met, self.feed, self.store)
         # the advisor's OWN bot. Sending and command polling use separate sessions (two threads).
         tg_http = http or Http({"api.telegram.org"}, rpm={"api.telegram.org": 20}, penalty_s={"api.telegram.org": 30})

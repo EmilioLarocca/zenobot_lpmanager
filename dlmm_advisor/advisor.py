@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from .config import Config
 from .indicators import Snapshot, snapshot
-from .learner import bbpos_bucket, pool_from_portfolio, regime_params, rsi_bucket, vol_class
+from .learner import bbpos_bucket, best_shape, pool_from_portfolio, regime_params, rsi_bucket, vol_class
 from .model import RangeModel, bins_for, range_from_width
 from .net import ApiError
 from .sources import SOL_MINT, TF_SEC, Candle, Meteora, PoolInfo, Position, PriceFeed
@@ -44,6 +44,20 @@ def tail_out_of_range_hours(cs: list[Candle], lo: float, hi: float, tf_sec: int)
             break
         n += 1
     return n * tf_sec / 3600
+
+
+SHAPE_NAMES = {"spot": "Spot", "curve": "Curve", "bidask": "Bid-Ask"}
+
+
+def learned_shape(params: dict | None, vclass: str | None) -> str | None:
+    """Your best shape for this pool type, from your own results (if one clearly leads)."""
+    st = ((params or {}).get("shapes") or {})
+    scope = st.get(vclass) if vclass and st.get(vclass) else st.get("all")
+    best = best_shape(scope) if scope else None
+    if not best:
+        return None
+    v = scope[best]
+    return f"{SHAPE_NAMES[best]} (your best shape here: avg {v['avg_pnl_pct']:+.2f}% over {v['n']} positions)"
 
 
 def recommend_range(price: float, snap: Snapshot, rp: dict, pool: PoolInfo, cfg: Config) -> dict:
@@ -183,6 +197,9 @@ class Advisor:
             "not_used": rp.get("not_used"),
             "stop_loss_pct": rp["stop_loss_pct"], "oor_limit_hours": rp["oor_hours"], "oor_action": rp["oor_action"],
         }
+        ls = learned_shape(params, vc)
+        if rec and ls:
+            rec["shape"] = ls
         a.rec = rec
         side = None if inr else ("above" if price > pos.max_price else "below")
         trending_away = (side == "below" and snap.regime == "trend_down") or (side == "above" and snap.regime == "trend_up")
@@ -285,6 +302,9 @@ class Advisor:
         price = pool.current_price or snap.price
         a = Advice("(new)", pool.address, pool.label, "ENTER", 0)
         a.rec = recommend_range(price, snap, rp, pool, cfg)
+        ls = learned_shape(params, vol_class(snap.sigma_pct, TF_SEC[cfg.timeframe]))
+        if a.rec and ls:
+            a.rec["shape"] = ls
         a.metrics = {"price": price, "regime": snap.regime, "rsi": snap.rsi, "adx": snap.adx, "atr_pct": snap.atr_pct,
                      "bb_pos": snap.bb_pos, "change_1h_pct": snap.change_1h_pct, "change_24h_pct": snap.change_24h_pct,
                      "pool_fee_tvl_24h_pct": pool.fee_tvl_24h_pct, "pool_tvl": pool.tvl, "volume_24h": pool.volume_24h,

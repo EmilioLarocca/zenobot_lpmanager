@@ -57,6 +57,9 @@ class Config:
     learn_days_back: int = 180
     scalp_max_minutes: float = 30.0   # positions held up to this long are analysed as scalps
     chain_gap_minutes: float = 10.0
+    read_shapes: bool = True            # read each position's real liquidity shape from its transaction
+    rpc_url: str = "https://api.mainnet-beta.solana.com"   # public Solana RPC (no key); or SOLANA_RPC_URL in env
+    rpc_rpm: float = 40.0               # RPC calls per minute (public limit: 40 per 10 s per method)
     measure_in: str = "usd"             # "usd" or "quote": unit for P&L, stops and replays of SOL pairs
     fee_share_prior: float = 0.3        # your share of the active bin when a pool has too little data to fit it   # reopened within this time with one edge kept = same trade extended
     min_samples: int = 8
@@ -78,6 +81,8 @@ class Config:
     @property
     def allowed_hosts(self) -> set[str]:
         hosts = {urlparse(self.meteora_base).hostname}
+        if self.read_shapes:
+            hosts.add(urlparse(self.rpc_url).hostname)
         if self.uses_jupiter:   # with Meteora-only settings Jupiter is not even reachable from the code
             hosts.add(urlparse(self.jup_base).hostname)
         if self.telegram_enabled:
@@ -126,11 +131,14 @@ def load(path: str | None) -> Config:
     cfg.telegram_bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", cfg.telegram_bot_token)
     cfg.telegram_chat_id = str(os.environ.get("TELEGRAM_CHAT_ID", cfg.telegram_chat_id))
     cfg.jup_api_key = os.environ.get("JUP_API_KEY", cfg.jup_api_key)
+    cfg.rpc_url = os.environ.get("SOLANA_RPC_URL") or cfg.rpc_url
     if os.environ.get("DLMM_DB_PATH"):
         cfg.db_path = os.environ["DLMM_DB_PATH"]
 
     validate(cfg)
     REDACTOR.add(*cfg.wallets, cfg.telegram_bot_token, cfg.jup_api_key)
+    if "?" in cfg.rpc_url or "api-key" in cfg.rpc_url or "api_key" in cfg.rpc_url:
+        REDACTOR.add(cfg.rpc_url, cfg.rpc_url.split("?", 1)[-1])   # keys in RPC URLs never reach the logs
     return cfg
 
 
@@ -146,7 +154,7 @@ def validate(cfg: Config) -> None:
         raise SystemExit(f"[config] timeframe must be one of {TIMEFRAMES}")
     if cfg.price_source not in ("jup", "meteora"):
         raise SystemExit("[config] price_source must be 'jup' or 'meteora'")
-    for base in (cfg.jup_base, cfg.meteora_base):
+    for base in (cfg.jup_base, cfg.meteora_base, cfg.rpc_url):
         if urlparse(base).scheme != "https":
             raise SystemExit(f"[config] only https endpoints are allowed: {base}")
     if cfg.telegram_enabled and not (cfg.telegram_bot_token and cfg.telegram_chat_id):
@@ -160,4 +168,5 @@ def validate(cfg: Config) -> None:
     cfg.jup_rpm = max(0.5, min(float(cfg.jup_rpm), 12.0))       # hard ceiling to protect the shared IP
     cfg.meteora_rpm = max(1.0, min(float(cfg.meteora_rpm), 120.0))
     cfg.meteora_live_rpm = max(1.0, min(float(cfg.meteora_live_rpm), 120.0))
+    cfg.rpc_rpm = max(1.0, min(float(cfg.rpc_rpm), 200.0))
     cfg.poll_minutes = max(1, int(cfg.poll_minutes))

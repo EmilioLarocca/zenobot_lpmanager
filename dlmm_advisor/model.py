@@ -18,8 +18,25 @@ from dataclasses import dataclass, asdict
 from .sources import Candle
 
 
+def shape_profile(shape: str, n: int, ja: int) -> list[float]:
+    """Relative liquidity per bin for a Meteora strategy shape, with the active bin at index ja.
+    Spot: flat. Curve: highest at the active bin, falling linearly to the edges. Bid-Ask: lowest at
+    the active bin, rising to the edges."""
+    if shape not in ("curve", "bidask") or n <= 1:
+        return [1.0] * n
+    ja = max(0, min(n - 1, ja))
+    D = max(ja, n - 1 - ja) or 1
+    if shape == "curve":
+        return [float(D - abs(k - ja) + 1) for k in range(n)]
+    return [float(abs(k - ja) + 1) for k in range(n)]
+
+
 class RangeModel:
-    def __init__(self, pl: float, pu: float, bin_step_bps: int, p_ref: float | None = None, capital: float = 1.0):
+    def __init__(self, pl: float, pu: float, bin_step_bps: int, p_ref: float | None = None, capital: float = 1.0,
+                 shape: str = "spot", profile: list[float] | None = None, x_share: float | None = None):
+        """`shape` spot|curve|bidask (profile built around p_ref), or `profile`: relative liquidity per
+        bin (custom). `x_share`: value share deposited in the base token (bins above the price), used to
+        balance the two sides as the real deposit was."""
         if pl <= 0:
             raise ValueError("lower price must be > 0")
         self.pl = pl
@@ -29,8 +46,46 @@ class RangeModel:
         self.lnr = math.log(self.r)
         self.n = max(1, int(round(math.log(self.pu / self.pl) / self.lnr)) + 1)
         self.v = 1.0
+        self.shape = shape if profile is None else "custom"
+        self.x_share = x_share
+        self.w: list[float] | None = None
+        ja = self._j(p_ref) - 1 if p_ref else 0
+        if profile is not None and len(profile) == self.n and sum(profile) > 0:
+            w = list(profile)
+        elif shape in ("curve", "bidask") and p_ref:
+            w = shape_profile(shape, self.n, ja)
+        else:
+            w = None
+        if w is not None and x_share is not None and p_ref:
+            w = self._balance(w, ja, x_share)
+        if w is not None:
+            tot = sum(w)
+            self.w = [x / tot for x in w]
+            self.q = [self.pl * self.r ** k for k in range(self.n)]
+            self.A = [0.0]
+            for x in self.w:
+                self.A.append(self.A[-1] + x)
+            self.S = [0.0] * (self.n + 1)
+            for k in range(self.n - 1, -1, -1):
+                self.S[k] = self.S[k + 1] + self.w[k] / self.q[k]
         if p_ref:
             self.set_value(p_ref, capital)
+
+    def _balance(self, w: list[float], ja: int, xs: float) -> list[float]:
+        up = [k for k in range(self.n) if k > ja]
+        dn = [k for k in range(self.n) if k < ja]
+        su, sd = sum(w[k] for k in up), sum(w[k] for k in dn)
+        if not up or not dn or su <= 0 or sd <= 0 or not 0 < xs < 1:
+            return w
+        out = list(w)
+        mid = w[ja] if 0 <= ja < self.n else 0
+        for k in up:
+            out[k] = w[k] / su * xs
+        for k in dn:
+            out[k] = w[k] / sd * (1 - xs)
+        if 0 <= ja < self.n:
+            out[ja] = mid / (su + sd + mid) if (su + sd + mid) else 0
+        return out
 
     @property
     def log_width(self) -> float:
@@ -45,11 +100,16 @@ class RangeModel:
     def _inv_sum(self, j: int) -> float:
         if j >= self.n:
             return 0.0
+        if self.w is not None:
+            return self.S[j]
         return (self.r ** -j - self.r ** -self.n) / (1 - 1 / self.r) / self.pl
+
+    def _below(self, j: int) -> float:
+        return self.A[j] if self.w is not None else float(j)
 
     def raw(self, p: float) -> float:
         j = self._j(p)
-        return j + p * self._inv_sum(j)
+        return self._below(j) + p * self._inv_sum(j)
 
     def value(self, p: float) -> float:
         return self.v * self.raw(p)
@@ -60,7 +120,14 @@ class RangeModel:
     def composition(self, p: float) -> tuple[float, float]:
         """(amount X, amount Y) held at price p."""
         j = self._j(p)
-        return self.v * self._inv_sum(j), self.v * j
+        return self.v * self._inv_sum(j), self.v * self._below(j)
+
+    def active_share(self, p: float) -> float:
+        """Share of the position's liquidity sitting in the bin the price is in (what earns fees)."""
+        if self.w is None:
+            return 1.0 / self.n
+        k = max(0, min(self.n - 1, self._j(p) - 1))
+        return self.w[k]
 
     def in_range(self, p: float) -> bool:
         return self.pl <= p <= self.pu
@@ -73,7 +140,8 @@ class RangeModel:
     def recentered(self, p: float, capital: float, rel: float = 0.5) -> "RangeModel":
         w = self.log_width
         pl = p * math.exp(-rel * w)
-        return RangeModel(pl, pl * math.exp(w), self.bin_step, p_ref=p, capital=capital)
+        shape = self.shape if self.shape in ("curve", "bidask") else "spot"
+        return RangeModel(pl, pl * math.exp(w), self.bin_step, p_ref=p, capital=capital, shape=shape)
 
 
 def range_from_width(p: float, log_width: float, rel: float = 0.5) -> tuple[float, float]:
@@ -120,29 +188,28 @@ class VolumeFees:
     """Fees earned candle by candle from the volume actually traded while in range.
 
     fee_i = coef * volume_i * share(L) / share(L0)
-    share(L) = L / (L + b): your part of the active bin, where L is your liquidity per bin (USD) and
-    b the other providers' liquidity per bin (fitted per pool from your positions; None means fees
-    simply proportional to L, 0 means you own the bin). `coef` is calibrated so the replay of the
+    share(L) = L / (L + b): your part of the active bin, where L is your liquidity in the active bin
+    (USD) and b the other providers' liquidity in it (fitted per pool from your positions; None means
+    fees simply proportional to L, 0 means you own the bin). `coef` is calibrated so the replay of the
     real position earns exactly the fees it really earned, so the volume unit does not matter.
     """
     vol: list[float]
     coef: float
     dep: float
-    n0: int
+    L0: float
     b: float | None
 
-    def ratio(self, val: float, n: int) -> float:
-        L, L0 = val * self.dep / max(n, 1), self.dep / max(self.n0, 1)
-        if L0 <= 0:
+    def ratio_for(self, L: float) -> float:
+        if self.L0 <= 0:
             return 1.0
         if self.b is None:
-            return L / L0
+            return L / self.L0
         if self.b <= 0:
             return 1.0
-        return (L / (L + self.b)) / (L0 / (L0 + self.b))
+        return (L / (L + self.b)) / (self.L0 / (self.L0 + self.b))
 
-    def fee(self, i: int, val: float, n: int) -> float:
-        return self.coef * self.vol[i] * self.ratio(val, n)
+    def fee(self, i: int, val: float, m: "RangeModel", p: float) -> float:
+        return self.coef * self.vol[i] * self.ratio_for(val * self.dep * m.active_share(p))
 
 
 def simulate(cs: list[Candle], start: int, end: int, model: RangeModel, fee_rate: float,
@@ -172,7 +239,7 @@ def simulate(cs: list[Candle], start: int, end: int, model: RangeModel, fee_rate
         val = m.value(p)
         if m.in_range(p):
             if fees_model is not None:
-                fees += fees_model.fee(i, val, m.n)
+                fees += fees_model.fee(i, val, m, p)
                 fee_units += fees_model.vol[i]
             else:
                 fees += fee_rate * val * tf_h

@@ -168,8 +168,35 @@ class World:
                 "tvl": 100000.0, "volume": {"24h": fees * 400}, "fees": {"24h": fees, "1h": fees / 24},
                 "dynamic_fee_pct": 0.25, "is_blacklisted": False}
 
+    def shape_type(self, addr):
+        import hashlib
+        return int(hashlib.md5(addr.encode()).hexdigest(), 16) % 6   # 0..5: Spot/Curve/Bid-Ask, one-sided and balanced
+
+    def rpc(self, body):
+        import struct
+        from dlmm_advisor.shapes import DLMM_PROGRAM, _disc, b58encode
+        if body["method"] == "getSlot":
+            return {"result": 123}
+        sig = body["params"][0]
+        if getattr(self, "rpc_down", False):
+            return {"error": {"message": "rate limited"}}
+        addr = sig[3:]
+        d = next((x for v in list(self.closed.values()) + list(self.open.values()) for x in v
+                  if x["positionAddress"] == addr), None)
+        if d is None:
+            return {"result": None}
+        data = _disc("add_liquidity_by_strategy") + struct.pack(
+            "<QQiiiiB", 10**9, 10**9, 0, 5, int(d["lowerBinId"]), int(d["upperBinId"]), self.shape_type(addr))
+        return {"result": {"transaction": {"message": {
+            "accountKeys": [WALLET, "ComputeBudget111111111111111111111111111111", DLMM_PROGRAM],
+            "instructions": [{"programIdIndex": 1, "accounts": [], "data": "3gJqkocMWaMm"},
+                             {"programIdIndex": 2, "accounts": [0], "data": b58encode(data)}]}},
+            "meta": {"innerInstructions": [], "loadedAddresses": {"writable": [], "readonly": []}}}}
+
     def route(self, method, url, params=None, json_body=None):
         params = params or {}
+        if "solana.com" in url:
+            return self.rpc(json_body)
         if "api.telegram.org" in url:
             self.sent = getattr(self, "sent", []) + [json_body]
             return {"ok": True, "result": {"username": "testbot"}}
@@ -205,6 +232,12 @@ class World:
                               "tokenXMint": pj["token_x"]["address"], "tokenYMint": pj["token_y"]["address"],
                               "binStep": str(pj["pool_config"]["bin_step"]), "positions": len(v)})
             return {"pools": pools, "hasNext": False}
+        m = re.match(r"/positions/(\w+)/historical", path)
+        if m:
+            addr = m.group(1)
+            d = next((x for v in list(self.closed.values()) + list(self.open.values()) for x in v
+                      if x["positionAddress"] == addr), None)
+            return {"events": [{"eventType": "add", "signature": f"Sig{addr}", "blockTime": d["createdAt"]}] if d else []}
         m = re.match(r"/positions/(\w+)/pnl", path)
         if m:
             pool = m.group(1)

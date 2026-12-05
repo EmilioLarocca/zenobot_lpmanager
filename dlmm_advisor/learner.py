@@ -26,6 +26,7 @@ from .sources import (MET_SEC, SOL_MINT, STABLE_MINTS, TF_SEC, Candle, Meteora, 
                       SolUsd, pick_history_tf)
 from . import chains as range_ext
 from .scalps import aggregate_scalps, build_scalp_sample, context_window, is_scalp
+from .shapes import ShapeReader
 from .store import Store
 from .util import clamp, mean, median, now, stdev, to_float
 
@@ -36,7 +37,7 @@ OOR_GRID = [0.5, 1, 2, 4, 8, 12, 24, 48, None]
 SL_GRID = [0.03, 0.05, 0.08, 0.12, 0.2, None]
 RB_GRID = [0.5, 1, 2, 4, 8, 12, 24]
 REGIMES = ("range", "trend_up", "trend_down")
-MODEL_VERSION = 2   # bump when the replay model changes: older results are redone automatically
+MODEL_VERSION = 3   # bump when the replay model changes: older results are redone automatically
 PRE_CANDLES = 120  # live-timeframe candles before entry used for the entry indicators
 HOLD_KEY = Policy().key()
 
@@ -144,6 +145,7 @@ class Learner:
         self.store = store
         self.met_live: Meteora | None = None   # set by the app: recent checks use the live budget
         self.solusd: SolUsd | None = None      # set by the app: SOL/USD history to measure SOL pairs in USD
+        self.shapes: ShapeReader | None = None  # set by the app: reads each position's real liquidity shape
         self.progress: dict = {"running": False}
 
     # ------------------------------------------------------------------ collect
@@ -209,7 +211,7 @@ class Learner:
                 sat = self._fit_pool(pool, todo, hist)
                 for pos in todo:
                     try:
-                        smp = self.build_sample(pool, pos, hist, sat)
+                        smp = self.build_sample(pool, pos, hist, sat, met)
                     except ApiError as e:
                         log.warning("sample %s skipped for now (API): %s", pos.address[:8], e)
                         complete = False
@@ -287,8 +289,43 @@ class Learner:
                 pts.append((p.deposits_usd / m.n, p.fees_total_usd / u))
         return fit_saturation(pts)
 
+    def _read_shape(self, pos: Position, met: Meteora | None) -> dict | None:
+        """The liquidity shape you chose, decoded from the transaction that first added liquidity."""
+        if self.shapes is None:
+            return None
+        try:
+            events = (met or self.met).position_events(pos.address)
+            adds = sorted((e for e in events if str(e.get("eventType", "")).lower() == "add" and e.get("signature")),
+                          key=lambda e: int(to_float(e.get("blockTime"))))
+            if not adds:
+                return None
+            raw = pos.raw or {}
+            lo = pos.lower_bin if raw.get("lowerBinId") is not None else None
+            hi = pos.upper_bin if raw.get("upperBinId") is not None else None
+            return self.shapes.shape_of(adds[0]["signature"], lo, hi)
+        except ApiError as e:
+            log.debug("shape of %s not read: %s", pos.address[:8], e)
+            return None
+
+    @staticmethod
+    def _profile(dec: dict, n: int) -> list[float] | None:
+        """Relative liquidity per bin for custom (weight / distribution) adds, stretched to n bins."""
+        if "weights" in dec:
+            per_bin = dec["weights"]
+        elif "dist" in dec:
+            per_bin = {b: dx + dy for b, (dx, dy) in dec["dist"].items()}
+        else:
+            return None
+        lo, hi = dec["lower_bin"], dec["upper_bin"]
+        src = [float(per_bin.get(b, 0)) for b in range(lo, hi + 1)]
+        if not src or sum(src) <= 0:
+            return None
+        if len(src) == n:
+            return src
+        return [src[min(len(src) - 1, int(k * len(src) / n))] for k in range(n)]
+
     def build_sample(self, pool: PoolInfo, pos: Position, hist: PoolHistory | None = None,
-                     sat: tuple[float | None, bool] = (None, False)) -> dict:
+                     sat: tuple[float | None, bool] = (None, False), met: Meteora | None = None) -> dict:
         cfg = self.cfg
         self._fill_times(pos)
         base = {
@@ -361,7 +398,17 @@ class Learner:
             base["skip"] = "price data does not match the position's range units"
             return base
 
-        actual = RangeModel(pos.min_price, pos.max_price, pool.bin_step, p_ref=p0)
+        # the real shape (Spot / Curve / Bid-Ask / custom) and how the deposit was split between the tokens
+        dec = self._read_shape(pos, met)
+        shape = dec["shape"] if dec else "spot"
+        dep_tot = pos.dep_x_usd + pos.dep_y_usd
+        xs = pos.dep_x_usd / dep_tot if dep_tot > 0 else None
+        probe_m = RangeModel(pos.min_price, pos.max_price, pool.bin_step)
+        prof = self._profile(dec, probe_m.n) if dec and shape == "custom" else None
+        actual = RangeModel(pos.min_price, pos.max_price, pool.bin_step, p_ref=p0,
+                            shape=shape if shape in ("curve", "bidask") else "spot", profile=prof, x_share=xs)
+        base["shape"] = actual.shape
+        base["shape_src"] = "transaction" if dec else "assumed"
         rel0 = clamp(actual.rel_position(p0), 0.0, 1.0)
         fees_frac = pos.fees_total_usd / pos.deposits_usd if pos.deposits_usd > 0 else 0.0
 
@@ -382,7 +429,7 @@ class Learner:
             if not fitted:
                 prior = cfg.fee_share_prior
                 b = (pos.deposits_usd / actual.n) * (1 - prior) / prior
-            fm = VolumeFees([c.v for c in cs], 1.0, pos.deposits_usd, actual.n, b)
+            fm = VolumeFees([c.v for c in cs], 1.0, pos.deposits_usd, pos.deposits_usd * actual.active_share(p0), b)
             probe = simulate(cs, s_idx, e_idx, actual, 0.0, Policy(), tfh, fees_model=fm)
             fm.coef = fees_frac / probe.fees if probe.fees > 0 else 0.0
             base.update({"fee_model": "volume", "fee_share_fitted": fitted,
@@ -417,7 +464,8 @@ class Learner:
                 lw = 2 * m * sigma_h
                 pl, pu = range_from_width(p0, lw, rel0)
                 n_alt = bins_for(lw, pool.bin_step)
-                alt = RangeModel(pl, pu, pool.bin_step, p_ref=p0)
+                alt = RangeModel(pl, pu, pool.bin_step, p_ref=p0, x_share=xs,
+                                 shape=actual.shape if actual.shape in ("curve", "bidask") else "spot")
                 # volume model: your share of each bin follows your liquidity per bin (with saturation);
                 # time model fallback: fees scale with concentration
                 fr = fee_rate * clamp(actual.n / n_alt, 0.02, 20.0)
@@ -604,6 +652,19 @@ def aggregate(samples: list[dict], cfg: Config, open_meta: list[dict] | None = N
             if grp_cr:
                 out["regimes"][f"vol:{vc}|{r}"], _ = rules(grp_cr, sc_c)
 
+    # results by liquidity shape (only positions whose shape was read from their transaction)
+    shapes: dict = {}
+    for scope in ("all",) + VOL_CLASSES:
+        grp = [s for s in valid if s.get("shape_src") == "transaction" and (scope == "all" or s.get("vol_class") == scope)]
+        by = defaultdict(list)
+        for s_ in grp:
+            by[s_.get("shape", "spot")].append(s_["pnl_pct"])
+        if by:
+            shapes[scope] = {sh: {"n": len(v), "avg_pnl_pct": mean(v), "win_rate": sum(x > 0 for x in v) / len(v)}
+                             for sh, v in by.items()}
+    out["shapes"] = shapes
+    out["shapes_read"] = sum(1 for s in valid if s.get("shape_src") == "transaction")
+
     # entry timing statistics (actual results)
     entry: dict = {}
     for label, fn, key in (("rsi", rsi_bucket, "rsi"), ("bb_pos", bbpos_bucket, "bb_pos")):
@@ -681,8 +742,14 @@ def insights(p: dict, sims: list[dict], hold: list[float], cfg: Config) -> list[
     elif a.get("exit_policy") == HOLD_KEY and sims:
         msgs.append("No stop/exit rule clearly beat what you actually did; a safety stop is still applied.")
     if a.get("oor_action"):
-        msgs.append(f"When out of range, the best historical response was: {a['oor_action'].upper()} "
-                    f"({', '.join(f'{k} {v:+.2f}%' for k, v in a.get('oor_options_pct', {}).items())}).")
+        opts = a.get("oor_options_pct", {})
+        listing = ", ".join(f"{k} {v:+.2f}%" for k, v in opts.items())
+        top = max(opts, key=opts.get) if opts else None
+        if a["oor_action"] == "hold" and top and top != "hold":
+            msgs.append(f"When out of range, {top} scored a little better than waiting ({listing}), but not "
+                        f"consistently across your positions, so the advisor keeps waiting as the default.")
+        else:
+            msgs.append(f"When out of range, the best historical response was: {a['oor_action'].upper()} ({listing}).")
     below = p.get("exit_sides", {}).get("below")
     if below and below["n"] >= 2 and (below["avg_pnl_pct"] or 0) < 0:
         msgs.append(f"{below['n']} positions ended below range (token dumped) with avg {below['avg_pnl_pct']:+.1f}%: "
@@ -691,13 +758,32 @@ def insights(p: dict, sims: list[dict], hold: list[float], cfg: Config) -> list[
     for b, st in rsi.items():
         if st["n"] >= 3 and (st["avg_pnl_pct"] or 0) < -2:
             msgs.append(f"Entries with RSI {b} averaged {st['avg_pnl_pct']:+.1f}% ({st['n']} positions): avoid them.")
+    names = {"spot": "Spot", "curve": "Curve", "bidask": "Bid-Ask", "custom": "custom shapes"}
+    for scope, st in (p.get("shapes") or {}).items():
+        best = best_shape(st)
+        if best:
+            where = "all pools" if scope == "all" else {"low": "calm pools", "mid": "medium-volatility pools",
+                                                        "high": "high-volatility pools"}[scope]
+            rest = ", ".join(f"{names.get(k, k)} {v['avg_pnl_pct']:+.2f}% ({v['n']})" for k, v in st.items()
+                             if k != best and v["n"] >= 10)
+            msgs.append(f"In {where}, {names.get(best, best)} did best: avg {st[best]['avg_pnl_pct']:+.2f}% "
+                        f"({st[best]['n']} positions) vs {rest}.")
     cal = p.get("calibration", {})
     if cal.get("median_abs_err_pp") is not None:
-        msgs.append(f"Model check: replaying {cal['n']} positions reproduces their actual PnL (in quote token) "
+        msgs.append(f"Model check: replaying {cal['n']} positions reproduces their actual PnL "
                     f"within {cal['median_abs_err_pp']:.1f} pts (median).")
     return msgs
 
 
+
+
+def best_shape(st: dict, min_n: int = 10, lead_pp: float = 0.5) -> str | None:
+    """The shape with the best average result, if it leads the next one clearly (enough positions each)."""
+    rows = sorted(((k, v) for k, v in (st or {}).items() if v["n"] >= min_n and k != "custom"),
+                  key=lambda kv: kv[1]["avg_pnl_pct"], reverse=True)
+    if len(rows) < 2 or rows[0][1]["avg_pnl_pct"] - rows[1][1]["avg_pnl_pct"] < lead_pp:
+        return None
+    return rows[0][0]
 
 
 def regime_params(params: dict | None, regime: str, cfg: Config, vclass: str | None = None) -> dict:

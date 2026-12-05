@@ -52,11 +52,11 @@ class TestFees(unittest.TestCase):
         self.assertEqual(fit_saturation([(100, 1)] * 6), (None, False))         # no variety in size
 
     def test_diminishing_returns(self):
-        f = VolumeFees([1.0], 1.0, dep=1000, n0=20, b=50.0)                    # L0 = 50 = others' liquidity
-        self.assertAlmostEqual(f.ratio(1.0, 20), 1.0)
-        self.assertAlmostEqual(f.ratio(1.0, 10), (100 / 150) / (50 / 100), 6)   # half the bins: x1.33, not x2
-        self.assertAlmostEqual(VolumeFees([1.0], 1, 1000, 20, None).ratio(1.0, 10), 2.0)   # proportional
-        self.assertAlmostEqual(VolumeFees([1.0], 1, 1000, 20, 0.0).ratio(1.0, 10), 1.0)    # you own the bin
+        f = VolumeFees([1.0], 1.0, dep=1000, L0=50.0, b=50.0)                # others hold as much as you
+        self.assertAlmostEqual(f.ratio_for(50.0), 1.0)
+        self.assertAlmostEqual(f.ratio_for(100.0), (100 / 150) / (50 / 100), 6)   # 2x liquidity: x1.33, not x2
+        self.assertAlmostEqual(VolumeFees([1.0], 1, 1000, 50.0, None).ratio_for(100.0), 2.0)   # proportional
+        self.assertAlmostEqual(VolumeFees([1.0], 1, 1000, 50.0, 0.0).ratio_for(100.0), 1.0)    # you own the bin
 
     def test_replays_use_volume_and_match_real_fees(self):
         w = World()
@@ -119,10 +119,11 @@ class TestModelUpgrade(unittest.TestCase):
         s = next(x for x in app.store.samples() if x.get("sim"))
         old = {k: v for k, v in s.items() if k not in ("v", "fee_model", "measured_in")}
         app.store.put_sample(s["address"], s["pool"], s["closed"], old)          # looks like a v1 result
-        app.store.set("migration:model_v2", False)
+        from dlmm_advisor.learner import MODEL_VERSION
+        app.store.set(f"migration:model_v{MODEL_VERSION}", False)
         app.learn()
         again = next(x for x in app.store.samples() if x["address"] == s["address"])
-        self.assertEqual(again.get("v"), 2)
+        self.assertEqual(again.get("v"), MODEL_VERSION)
         self.assertIn("fee_model", again)
 
 

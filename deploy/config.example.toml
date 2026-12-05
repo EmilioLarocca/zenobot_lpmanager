@@ -41,6 +41,9 @@ learn_days_back = 180       # history window (max 365)
 scalp_max_minutes = 30      # positions held up to this long are analysed as scalps (separate rules)
 chain_gap_minutes = 10      # closed + reopened within this time keeping the bottom (or top) = one trade extended
 measure_in = "usd"          # "usd" or "quote": unit for P&L, stops and replays of SOL pairs
+read_shapes = true          # read each position's real shape (Spot/Curve/Bid-Ask) from its transaction
+rpc_url = "https://api.mainnet-beta.solana.com"   # free public RPC; SOLANA_RPC_URL in env overrides it
+rpc_rpm = 40                # RPC calls per minute (public limit: 40 per 10 s for one method)
 fee_share_prior = 0.3       # your share of the active bin, used only where a pool has too little data to fit it
 min_samples = 8             # closed positions before learned rules get full weight
 shrinkage_k = 5
