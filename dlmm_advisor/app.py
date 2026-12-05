@@ -53,6 +53,7 @@ class App:
         self.tg_poll = poll
         self._stop = threading.Event()
         self._learn_lock = threading.Lock()
+        self._cmd_slots = threading.BoundedSemaphore(3)
 
     # ------------------------------------------------------------------ actions
     def learn(self, wait: bool = True) -> dict | None:
@@ -63,6 +64,32 @@ class App:
             return self._learn()
         finally:
             self._learn_lock.release()
+
+    def start_learning(self, notify_done: bool = True) -> bool:
+        """Learn in a background thread. Returns False if a pass is already running."""
+        if self.learner.progress.get("running") or self._learn_lock.locked():
+            return False
+
+        def _bg():
+            try:
+                p = self.learn(wait=False)
+                if notify_done and p and not self.learner.progress.get("running"):
+                    lines = [f"✅ <b>Learning finished</b>: {p.get('n', 0)} closed positions analysed, "
+                             f"{p.get('n_sim', 0)} replayed. Send /params for the full rules."]
+                    lines += ["• " + esc(x) for x in p.get("insights", [])[:4]]
+                    self.notify("\n".join(lines))
+            except Exception:
+                log.exception("background learning failed (will retry at the daily digest)")
+        threading.Thread(target=_bg, daemon=True, name="learn").start()
+        return True
+
+    def learning_status(self) -> str:
+        pr = self.learner.progress
+        if not pr.get("running"):
+            return ""
+        mins = (time.time() - pr.get("started", time.time())) / 60
+        return (f"Learning in progress: pool {pr.get('pool', 0)}/{pr.get('total', 0)}, "
+                f"{pr.get('added', 0)} new closed positions analysed ({mins:.0f} min so far).")
 
     def _learn(self) -> dict:
         added = 0
@@ -155,12 +182,7 @@ class App:
         p = self.store.latest_params()
         if not p or now() - p.get("created", 0) > 86400:
             # learn in the background: monitoring starts immediately with the rules learned so far
-            def _bg():
-                try:
-                    self.learn()
-                except Exception:
-                    log.exception("background learning failed (will retry at the daily digest)")
-            threading.Thread(target=_bg, daemon=True, name="learn").start()
+            self.start_learning(notify_done=True)
         if self.tg_poll and self.cfg.telegram_commands:
             self.tg_poll.set_commands()
             threading.Thread(target=self._commands, daemon=True, name="tg-commands").start()
@@ -206,11 +228,16 @@ class App:
                     log.warning("ignored a message from an unknown chat")
                     continue
                 text = ((u.get("message") or {}).get("text") or "").strip()
-                try:
-                    self.handle_command(text)
-                except Exception as e:
-                    log.exception("command failed")
-                    self.notify(f"command failed: {esc(e)}")
+                # each command runs on its own so a slow one never blocks the others
+                threading.Thread(target=self._safe_command, args=(text,), daemon=True).start()
+
+    def _safe_command(self, text: str) -> None:
+        with self._cmd_slots:
+            try:
+                self.handle_command(text)
+            except Exception as e:
+                log.exception("command failed")
+                self.notify(f"command failed: {esc(e)}")
 
     def handle_command(self, text: str) -> None:
         parts = text.split()
@@ -222,7 +249,9 @@ class App:
                         "new position\n/learn: re-learn from closed positions\n/params: show learned rules")
         elif cmd == "/status":
             adv = self.analyze()
-            self.notify("\n\n".join(advice_text(a, html=True) for a in adv) or "No open positions.")
+            st = self.learning_status()
+            body = "\n\n".join(advice_text(a, html=True) for a in adv) or "No open positions."
+            self.notify(body + (f"\n\n⏳ {esc(st)} Rules still use defaults until it finishes." if st else ""))
         elif cmd == "/plan":
             if len(parts) < 2:
                 self.notify("Usage: /plan &lt;pool address&gt; [capital in USD]")
@@ -230,9 +259,15 @@ class App:
             cap = float(parts[2]) if len(parts) > 2 else None
             self.notify(advice_text(self.advisor.plan(parts[1], cap, self.store.latest_params()), html=True))
         elif cmd == "/learn":
-            self.notify("Learning from closed positions…")
-            self.notify(params_text(self.learn(), html=True))
+            st = self.learning_status()
+            if st:
+                self.notify(f"⏳ {esc(st)}\nI'll message you when it's done.")
+            elif self.start_learning(notify_done=True):
+                self.notify("⏳ Learning from closed positions started. I'll message you when it's done.")
+            else:
+                self.notify("⏳ Learning is already running. I'll message you when it's done.")
         elif cmd == "/params":
-            self.notify(params_text(self.store.latest_params(), html=True))
+            st = self.learning_status()
+            self.notify((f"⏳ {esc(st)}\n\n" if st else "") + params_text(self.store.latest_params(), html=True))
         else:
             self.notify("Unknown command. Send /help.")

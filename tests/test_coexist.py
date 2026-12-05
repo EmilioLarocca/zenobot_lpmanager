@@ -187,3 +187,39 @@ class TestIPv6Logging(unittest.TestCase):
         h.s.request = mock.Mock(return_value=Resp(200, {"ok": 1}))
         h.get("https://dlmm.datapi.meteora.ag/x")
         self.assertNotIn("dlmm.datapi.meteora.ag", h.ipv6)
+
+
+class TestLearnCommandNeverBlocks(unittest.TestCase):
+    def test_learn_while_learning_replies_immediately(self):
+        import threading
+        from dlmm_advisor.app import App
+        w = World()
+        cfg = Config(wallets=[WALLET], db_path=os.path.join(tempfile.mkdtemp(), "t.db"), telegram_enabled=True,
+                     telegram_bot_token="1:x", telegram_chat_id="42")
+        validate(cfg)
+        app = App(cfg, http=FakeHttp(w))
+        gate = threading.Event()
+        real = app.learner.collect
+
+        def slow_collect(wallet):
+            app.learner.progress = {"running": True, "pool": 3, "total": 9, "added": 12, "started": time.time()}
+            gate.wait(5)
+            app.learner.progress = {"running": False}
+            return real(wallet)
+        app.learner.collect = slow_collect
+        self.assertTrue(app.start_learning())
+        time.sleep(0.2)
+        n = len(getattr(w, "sent", []))
+        t = time.time()
+        app.handle_command("/learn")
+        app.handle_command("/status")
+        self.assertLess(time.time() - t, 3)                      # did not wait for learning
+        texts = [m["text"] for m in w.sent[n:]]
+        self.assertTrue(any("pool 3/9" in x for x in texts))
+        self.assertTrue(any("Learning in progress" in x for x in texts))
+        gate.set()
+        for _ in range(50):
+            if any("Learning finished" in m["text"] for m in w.sent):
+                break
+            time.sleep(0.1)
+        self.assertTrue(any("Learning finished" in m["text"] for m in w.sent))

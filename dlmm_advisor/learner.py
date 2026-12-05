@@ -124,6 +124,7 @@ class Learner:
         self.met = met
         self.feed = feed
         self.store = store
+        self.progress: dict = {"running": False}
 
     # ------------------------------------------------------------------ collect
     def collect(self, wallet: str) -> int:
@@ -136,8 +137,10 @@ class Learner:
         total = len(pools)
         changed = 0
         t0 = last_log = time.time()
+        self.progress = {"running": True, "pool": 0, "total": total, "added": 0, "started": t0}
         log.info("learning: %d pools with closed positions in the last %d days", total, self.cfg.learn_days_back)
         for n, item in enumerate(pools, 1):
+            self.progress.update(pool=n, added=added)
             addr = item.get("poolAddress")
             if not addr:
                 continue
@@ -185,6 +188,7 @@ class Learner:
                 last_log = time.time()
                 log.info("learning: pool %d/%d, %d new closed positions so far (%.0f min)",
                          n, total, added, (time.time() - t0) / 60)
+        self.progress = {"running": False}
         log.info("learning: %d pools checked (%d changed), %d new closed positions", total, changed, added)
         return added
 

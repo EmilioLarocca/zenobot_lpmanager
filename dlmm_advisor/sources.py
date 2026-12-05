@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
@@ -214,13 +215,13 @@ class Meteora:
 
     def ohlcv(self, pool: str, native_tf: str, start: int, end: int) -> list[Candle]:
         """Pool OHLCV between start and end. Meteora caps the range per request (undocumented), so
-        the window starts at 288 candles and halves on "time range too large"; the working size is
-        remembered per timeframe."""
+        the window starts at 72 candles (what it accepts today) and halves on "time range too large";
+        the working size is remembered per timeframe."""
         step = MET_SEC[native_tf]
         out: dict[int, Candle] = {}
         s = start
         while s < end:
-            span = self._span.get(native_tf, step * 288)
+            span = self._span.get(native_tf, step * 72)   # Meteora accepts ~72 candles per request
             e = min(end, s + span)
             try:
                 d = self.http.get(f"{self.base}/pools/{pool}/ohlcv",
@@ -349,6 +350,7 @@ class PriceFeed:
         self._bad_jup: set[str] = set()
         # live Meteora candles kept in memory: each check only downloads the newest ones
         self._live: dict[tuple[str, str], dict[int, Candle]] = {}
+        self._live_lock = threading.Lock()
 
     def _jup_pair(self, pool: PoolInfo, tf: str, count: int, end: int | None) -> list[Candle]:
         kw = {"live_ttl": self.live_ttl}
@@ -362,16 +364,22 @@ class PriceFeed:
         native = TF_MET_NATIVE[tf]
         nsec = MET_SEC[native]
         if live:
-            cache = self._live.setdefault((pool.address, native), {})
-            # cache already covers the start: fetch only from the last two candles (the last one was partial)
-            fetch_from = max(cache) - nsec if cache and min(cache) <= start + nsec else start
-            for c in self.met.ohlcv(pool.address, native, fetch_from, end):
-                cache[c.t] = c
-            for t in [t for t in cache if t < start - 2 * nsec]:
-                del cache[t]
-            cs = [cache[t] for t in sorted(cache) if start - nsec <= t <= end]
-        else:
-            cs = self.met.ohlcv(pool.address, native, start, end)
+            with self._live_lock:
+                return self._met_live(pool, tf, native, nsec, start, end)
+        cs = self.met.ohlcv(pool.address, native, start, end)
+        if TF_SEC[tf] > nsec:
+            cs = resample(cs, TF_SEC[tf])
+        return cs
+
+    def _met_live(self, pool: PoolInfo, tf: str, native: str, nsec: int, start: int, end: int) -> list[Candle]:
+        cache = self._live.setdefault((pool.address, native), {})
+        # cache already covers the start: fetch only from the last two candles (the last one was partial)
+        fetch_from = max(cache) - nsec if cache and min(cache) <= start + nsec else start
+        for c in self.met.ohlcv(pool.address, native, fetch_from, end):
+            cache[c.t] = c
+        for t in [t for t in cache if t < start - 2 * nsec]:
+            del cache[t]
+        cs = [cache[t] for t in sorted(cache) if start - nsec <= t <= end]
         if TF_SEC[tf] > nsec:
             cs = resample(cs, TF_SEC[tf])
         return cs
