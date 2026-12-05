@@ -77,6 +77,12 @@ class Store:
                                    "ORDER BY closed_at", (since,)).fetchall()
         return [json.loads(r[0]) for r in rows]
 
+    def reset_learning(self) -> None:
+        with self.lock:
+            self.db.execute("DELETE FROM closed_samples")
+            self.db.execute("DELETE FROM kv WHERE key LIKE 'poolsig:%'")
+            self.db.commit()
+
     # --- params ---------------------------------------------------------
     def save_params(self, data: dict) -> None:
         with self.lock:

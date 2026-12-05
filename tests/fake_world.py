@@ -35,6 +35,8 @@ def _path(seed, p0, drift, vol, regime_flip=None):
 
 
 class World:
+    max_candles = 200
+
     def __init__(self):
         self.sol = _path(1, 200.0, 0.0, 0.002)
         self.a_in_sol = _path(2, 0.001, 0.0, 0.006)          # ranging token/SOL
@@ -161,8 +163,14 @@ class World:
                      for p, v in self.open.items() if v]
             return {"pools": pools, "hasNext": False}
         if path == "/portfolio":
-            pools = [{"poolAddress": p, "tokenX": "T", "tokenY": "Y", "binStep": "50"}
-                     for p, v in self.closed.items() if v]
+            pools = []
+            for p, v in self.closed.items():
+                if not v:
+                    continue
+                pj = self.pool_json(p)
+                pools.append({"poolAddress": p, "tokenX": pj["token_x"]["symbol"], "tokenY": pj["token_y"]["symbol"],
+                              "tokenXMint": pj["token_x"]["address"], "tokenYMint": pj["token_y"]["address"],
+                              "binStep": str(pj["pool_config"]["bin_step"]), "positions": len(v)})
             return {"pools": pools, "hasNext": False}
         m = re.match(r"/positions/(\w+)/pnl", path)
         if m:
@@ -173,8 +181,13 @@ class World:
         m = re.match(r"/pools/(\w+)/ohlcv", path)
         if m:
             pool = m.group(1)
-            cs = self.candles5(lambda t: self.pool_price(pool, t), int(params["start_time"]), int(params["end_time"]))
+            st, et = int(params["start_time"]), int(params["end_time"])
             step = {"5m": 300, "30m": 1800, "1h": 3600, "4h": 14400, "24h": 86400}[params["timeframe"]]
+            if (et - st) / step > self.max_candles:      # like the real API: undocumented range cap
+                from dlmm_advisor.net import ApiError
+                raise ApiError('dlmm.datapi.meteora.ag/ohlcv HTTP 400: {"message":"time range too large"}')
+            self.ohlcv_calls = getattr(self, "ohlcv_calls", 0) + 1
+            cs = self.candles5(lambda t: self.pool_price(pool, t), st, et)
             cs = resample(cs, step)
             return {"data": [{"timestamp": c.t, "timestamp_str": "", "open": c.o, "high": c.h, "low": c.l,
                               "close": c.c, "volume": c.v} for c in cs]}

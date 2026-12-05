@@ -17,7 +17,8 @@ def main(argv: list[str] | None = None) -> int:
     js.add_argument("--json", action="store_true", help="machine-readable output")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("doctor", help="check config, API connectivity and response formats")
-    sub.add_parser("learn", parents=[js], help="analyse closed positions and update learned rules")
+    lp = sub.add_parser("learn", parents=[js], help="analyse closed positions and update learned rules")
+    lp.add_argument("--reset", action="store_true", help="forget all analysed closed positions and start over")
     sub.add_parser("params", parents=[js], help="show learned rules")
     sub.add_parser("report", parents=[js], help="analyse open positions now")
     pp = sub.add_parser("plan", help="plan a new position in a pool")
@@ -42,6 +43,9 @@ def main(argv: list[str] | None = None) -> int:
         from .doctor import doctor
         return doctor(app)
     if args.cmd == "learn":
+        if args.reset:
+            app.store.reset_learning()
+            print("Learning data cleared; analysing closed positions from scratch (progress is logged).")
         p = app.learn()
         print(json.dumps(p, indent=2, default=str) if getattr(args, "json", False) else params_text(p))
     elif args.cmd == "params":

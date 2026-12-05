@@ -181,6 +181,7 @@ class Meteora:
     def __init__(self, http: Http, base: str):
         self.http = http
         self.base = base.rstrip("/")
+        self._span: dict[str, int] = {}
 
     def _paged(self, path: str, params: dict, list_key: str, page_size: int, ttl: float = 0) -> Iterator[dict]:
         page = 1
@@ -212,14 +213,24 @@ class Meteora:
         return d.get("events") or []
 
     def ohlcv(self, pool: str, native_tf: str, start: int, end: int) -> list[Candle]:
+        """Pool OHLCV between start and end. Meteora caps the range per request (undocumented), so
+        the window starts at 288 candles and halves on "time range too large"; the working size is
+        remembered per timeframe."""
         step = MET_SEC[native_tf]
         out: dict[int, Candle] = {}
-        chunk = step * 1000
         s = start
         while s < end:
-            e = min(end, s + chunk)
-            d = self.http.get(f"{self.base}/pools/{pool}/ohlcv",
-                              {"timeframe": native_tf, "start_time": s, "end_time": e}, ttl=60)
+            span = self._span.get(native_tf, step * 288)
+            e = min(end, s + span)
+            try:
+                d = self.http.get(f"{self.base}/pools/{pool}/ohlcv",
+                                  {"timeframe": native_tf, "start_time": s, "end_time": e}, ttl=60)
+            except ApiError as err:
+                if "too large" in str(err) and span > step * 12:
+                    self._span[native_tf] = max(step * 12, span // 2)
+                    log.info("Meteora OHLCV %s: window reduced to %d candles", native_tf, self._span[native_tf] // step)
+                    continue
+                raise
             for r in d.get("data") or []:
                 t = norm_ts(r.get("timestamp"))
                 if t is None:
@@ -405,7 +416,7 @@ class PriceFeed:
 
 
 def pick_history_tf(duration_s: int, max_candles: int = 1000) -> str:
-    for tf in ("5m", "15m", "30m", "1h", "4h", "1d"):
+    for tf in ("5m", "30m", "1h", "4h", "1d"):  # Meteora-native multiples only
         if duration_s / TF_SEC[tf] <= max_candles:
             return tf
     return "1d"

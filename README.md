@@ -34,7 +34,7 @@ Rebalances are **suggested, not executed**. Executing them automatically would n
 - Always shows a **suggested range**: width = learned multiple × volatility over your typical holding time. Placement follows the trend. It also suggests a shape (Spot, Bid-Ask or Curve) and the number of bins needed, and tells you when that's more than one position can hold.
 - Telegram alerts fire only when the action changes. Urgent ones repeat every 2h while they stay active. A daily digest is sent at `digest_hour`.
 
-**Learning from closed positions** (on start, daily, and whenever a position closes):
+**Learning from closed positions** (on start, daily, and whenever a position closes). It uses Meteora's own pool candles, fetched once per pool. Pools with no new closed positions are skipped, so after the first pass a re-learn takes seconds. The first pass over a big history (hundreds of pools) takes roughly 20 to 40 minutes. It logs its progress and can be interrupted and resumed. The service does it in the background, so monitoring starts right away.
 1. For each closed position it rebuilds the price path the position lived through. It then calibrates a fee rate so the model reproduces the fees you actually earned.
 2. It replays alternatives on that same path:
    - **Range width**: the same entry with narrower or wider ranges, 0.5× to 8× volatility. Fees scale with liquidity concentration.
@@ -92,7 +92,7 @@ You can also use the Hetzner web console (the `>_` button) instead of `ssh`. Upl
 
 ```
 dlmm-advisor doctor                 # config + connectivity + data-format check
-dlmm-advisor learn [--json]         # analyse closed positions, update rules
+dlmm-advisor learn [--reset] [--json]  # analyse closed positions, update rules (--reset: start over)
 dlmm-advisor params [--json]        # show learned rules and insights
 dlmm-advisor report [--json]        # analyse open positions now
 dlmm-advisor plan <POOL> [--capital 1000]   # entry check + range/size/exit plan for a new position

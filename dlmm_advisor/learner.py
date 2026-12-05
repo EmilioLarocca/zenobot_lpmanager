@@ -12,15 +12,19 @@ answer when samples are few) gives the parameters the live advisor uses.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
+import time
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 
 from .config import Config
 from .indicators import snapshot
 from .model import Policy, RangeModel, bins_for, range_from_width, simulate
 from .net import ApiError
-from .sources import SOL_MINT, STABLE_MINTS, TF_SEC, Meteora, PoolInfo, Position, PriceFeed, pick_history_tf
+from .sources import (SOL_MINT, STABLE_MINTS, TF_SEC, Candle, Meteora, PoolInfo, Position, PriceFeed,
+                      pick_history_tf, resample)
 from .store import Store
 from .util import clamp, mean, median, now, stdev, to_float
 
@@ -31,6 +35,7 @@ OOR_GRID = [0.5, 1, 2, 4, 8, 12, 24, 48, None]
 SL_GRID = [0.03, 0.05, 0.08, 0.12, 0.2, None]
 RB_GRID = [0.5, 1, 2, 4, 8, 12, 24]
 REGIMES = ("range", "trend_up", "trend_down")
+PRE_CANDLES = 120  # live-timeframe candles before entry used for the entry indicators
 HOLD_KEY = Policy().key()
 
 
@@ -42,6 +47,52 @@ def pool_from_portfolio(item: dict) -> PoolInfo:
         sym_x=item.get("tokenX", "X"), sym_y=item.get("tokenY", "Y"),
         bin_step=int(to_float(item.get("binStep"))), base_fee_pct=to_float(item.get("baseFee")),
     )
+
+
+class PoolHistory:
+    """Meteora pool candles for one pool, fetched ONCE per learning pass for the union of all the
+    windows its positions need (rebalance chains overlap a lot), then sliced per position.
+    5m candles when available, 30m as a fallback for old periods."""
+
+    def __init__(self, met: Meteora, pool: str, windows: list[tuple[int, int]]):
+        self.data: dict[int, list[Candle]] = {300: [], 1800: []}
+        for s, e in _merge(windows, gap=6 * 3600):
+            got = False
+            for native, sec in (("5m", 300), ("30m", 1800)):
+                try:
+                    cs = met.ohlcv(pool, native, s, e)
+                except ApiError as err:
+                    log.debug("ohlcv %s %s failed: %s", pool[:6], native, err)
+                    cs = []
+                if cs:
+                    self.data[sec] += [c for c in cs if c.c > 0]
+                    got = True
+                    break
+            if not got:
+                log.debug("no Meteora candles for %s in %d..%d", pool[:6], s, e)
+        for sec in self.data:
+            self.data[sec].sort(key=lambda c: c.t)
+
+    def get(self, start: int, end: int) -> tuple[list[Candle], int]:
+        """Candles in [start, end] at the finest native resolution that covers the window."""
+        for sec in (300, 1800):
+            cs = self.data[sec]
+            ts = [c.t for c in cs]
+            i, j = bisect_left(ts, start), bisect_right(ts, end)
+            sl = cs[i:j]
+            if len(sl) >= max(3, 0.2 * (end - start) / sec):  # illiquid pools skip empty candles
+                return sl, sec
+        return [], 0
+
+
+def _merge(windows: list[tuple[int, int]], gap: int) -> list[tuple[int, int]]:
+    out: list[list[int]] = []
+    for s, e in sorted(windows):
+        if out and s <= out[-1][1] + gap:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return [(s, e) for s, e in out]
 
 
 class Learner:
@@ -59,35 +110,54 @@ class Learner:
         except ApiError as e:
             log.error("closed portfolio fetch failed: %s", e)
             return 0
-        for item in pools:
+        total = len(pools)
+        changed = 0
+        t0 = time.time()
+        for n, item in enumerate(pools, 1):
             addr = item.get("poolAddress")
             if not addr:
                 continue
+            # skip pools whose summary did not change since they were fully learned
+            sig_key = f"poolsig:{addr}"
+            sig = json.dumps(item, sort_keys=True, default=str)
+            if self.store.get(sig_key) == sig:
+                continue
+            changed += 1
             try:
                 positions = self.met.positions(addr, wallet, "closed")
             except ApiError as e:
-                log.warning("positions for pool %s failed: %s", addr, e)
+                log.warning("positions for pool %s failed: %s", addr[:8], e)
                 continue
             todo = [p for p in positions if p.is_closed and not self.store.has_sample(p.address)]
-            if not todo:
-                continue
-            try:
-                pool = self.met.pool(addr)
-            except ApiError:
+            complete = True
+            if todo:
                 pool = pool_from_portfolio(item)
-            if not pool.bin_step:
-                pool.bin_step = int(to_float(item.get("binStep"))) or 1
-            for pos in todo:
-                try:
-                    s = self.build_sample(pool, pos)
-                except ApiError as e:
-                    log.warning("sample %s skipped for now (API): %s", pos.address[:8], e)
-                    continue
-                except Exception:
-                    log.exception("sample %s failed", pos.address[:8])
-                    s = {"address": pos.address, "pool": pool.address, "skip": "error"}
-                self.store.put_sample(pos.address, pool.address, pos.closed, s)
-                added += 1
+                if not pool.bin_step:
+                    pool.bin_step = 1
+                for p in todo:
+                    if not (p.created and p.closed):
+                        self._fill_times(p)
+                pre_s = PRE_CANDLES * TF_SEC[self.cfg.timeframe]
+                windows = [(p.created - pre_s, p.closed) for p in todo if p.created and p.closed]
+                hist = PoolHistory(self.met, addr, windows) if windows else None
+                for pos in todo:
+                    try:
+                        s = self.build_sample(pool, pos, hist)
+                    except ApiError as e:
+                        log.warning("sample %s skipped for now (API): %s", pos.address[:8], e)
+                        complete = False
+                        continue
+                    except Exception:
+                        log.exception("sample %s failed", pos.address[:8])
+                        s = {"address": pos.address, "pool": pool.address, "skip": "error"}
+                    self.store.put_sample(pos.address, pool.address, pos.closed, s)
+                    added += 1
+            if complete:
+                self.store.set(sig_key, sig)
+            if changed % 25 == 0:
+                log.info("learning: pool %d/%d, %d new closed positions so far (%.0f min)",
+                         n, total, added, (time.time() - t0) / 60)
+        log.info("learning: %d pools checked (%d changed), %d new closed positions", total, changed, added)
         return added
 
     def _fill_times(self, pos: Position) -> None:
@@ -102,7 +172,7 @@ class Learner:
             pos.created = pos.created or ts[0]
             pos.closed = pos.closed or ts[-1]
 
-    def build_sample(self, pool: PoolInfo, pos: Position) -> dict:
+    def build_sample(self, pool: PoolInfo, pos: Position, hist: PoolHistory | None = None) -> dict:
         cfg = self.cfg
         self._fill_times(pos)
         base = {
@@ -129,16 +199,35 @@ class Learner:
 
         # indicators at entry on the live timeframe (so live and learned features match)
         tf_live = cfg.timeframe
-        pre, _ = self.feed.candles(pool, tf_live, 150, end=pos.created)
-        snap = snapshot(pre, TF_SEC[tf_live])
+        live_sec = TF_SEC[tf_live]
+        if hist is not None:
+            pre, native = hist.get(pos.created - PRE_CANDLES * live_sec, pos.created)
+            snap_sec = native
+            if native and live_sec > native and live_sec % native == 0:
+                pre, snap_sec = resample(pre, live_sec), live_sec
+            src = "meteora"
+        else:
+            pre, src = self.feed.candles(pool, tf_live, PRE_CANDLES, end=pos.created)
+            snap_sec = live_sec
+        snap = snapshot(pre, snap_sec or live_sec)
+        # volatility per LIVE-timeframe candle (scaled if entry candles were coarser/finer)
+        sigma_live = (snap.sigma_pct or 0) * math.sqrt(live_sec / snap_sec) if snap_sec else 0
         base["regime"] = snap.regime
         base["entry"] = {k: getattr(snap, k) for k in
                          ("atr_pct", "vol_pct", "rsi", "adx", "bb_width_pct", "bb_pos", "ema_slope_pct",
                           "change_24h_pct")}
+        base["entry_tf_sec"] = snap_sec
 
         # price path during the position's life
         tf_h = pick_history_tf(duration, 800)
-        cs, src = self.feed.candles_between(pool, tf_h, pos.created, pos.closed)
+        if hist is not None:
+            cs, native = hist.get(pos.created - 1800, pos.closed)
+            if native and TF_SEC[tf_h] > native:
+                cs = resample(cs, TF_SEC[tf_h])
+            elif native:
+                tf_h = "5m" if native == 300 else "30m"
+        else:
+            cs, src = self.feed.candles_between(pool, tf_h, pos.created, pos.closed)
         base["path_tf"], base["path_src"] = tf_h, src
         cs = [c for c in cs if c.c > 0]
         if len(cs) < 3 or duration < 2 * TF_SEC[tf_h]:
@@ -152,10 +241,9 @@ class Learner:
         tfh = TF_SEC[tf_h] / 3600
         p0, p1 = cs[s_idx].c, cs[e_idx].c
         mid = math.sqrt(pos.min_price * pos.max_price)
-        if src == "jupiter" and not (mid / 4 <= p0 <= mid * 4):
-            # Jupiter USD ratio does not match the pool's price units: use the pool's own OHLCV
-            self.feed.mark_bad(pool.address)
-            return self.build_sample(pool, pos)
+        if not (mid / 4 <= p0 <= mid * 4):
+            base["skip"] = "price data does not match the position's range units"
+            return base
 
         actual = RangeModel(pos.min_price, pos.max_price, pool.bin_step, p_ref=p0)
         rel0 = clamp(actual.rel_position(p0), 0.0, 1.0)
@@ -173,8 +261,8 @@ class Learner:
             "model_err_pp": (hold.ret * 100 - base["quote_pnl_pct"]) if base["quote_pnl_pct"] is not None else None,
         })
 
-        sigma = (snap.sigma_pct or 0) / 100
-        h_candles = duration / TF_SEC[tf_live]
+        sigma = sigma_live / 100
+        h_candles = duration / live_sec
         sigma_h = sigma * math.sqrt(max(h_candles, 1))
         base["sigma_h"] = sigma_h
         width: dict[str, float] = {}

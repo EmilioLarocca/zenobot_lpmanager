@@ -34,7 +34,7 @@ class Config:
     jup_api_key: str = ""
     meteora_base: str = "https://dlmm.datapi.meteora.ag"
     jup_rpm: float = 6.0       # Jupiter calls/minute (shared server IP with the alert bot: keep low)
-    meteora_rpm: float = 60.0  # Meteora calls/minute (zenobot budgets 300/min of Meteora's limit)
+    meteora_rpm: float = 120.0  # Meteora calls/minute (zenobot budgets 300/min; Meteora allows ~1800/min)
     jup_penalty_minutes: float = 15.0  # pause Jupiter this long after any 429
     # strategy
     bankroll_usd: float = 0.0

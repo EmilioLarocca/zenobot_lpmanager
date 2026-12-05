@@ -41,8 +41,14 @@ class TestE2E(unittest.TestCase):
         print("\n" + params_text(p))
 
     def test_relearn_is_incremental(self):
+        n = len(self.app.http.calls)
         p2 = self.app.learn()
         self.assertEqual(p2["new_samples"], 0)
+        # unchanged pools are skipped entirely: only the portfolio list is fetched again
+        self.assertLessEqual(len(self.app.http.calls) - n, 2)
+
+    def test_meteora_window_adapts(self):
+        self.assertLessEqual(self.app.met._span["5m"] // 300, WORLD.max_candles)
 
     def test_report(self):
         adv = self.app.analyze()

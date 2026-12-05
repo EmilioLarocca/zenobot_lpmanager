@@ -54,17 +54,25 @@ class App:
         self._learn_lock = threading.Lock()
 
     # ------------------------------------------------------------------ actions
-    def learn(self) -> dict:
-        with self._learn_lock:
-            added = 0
-            for w in self.cfg.wallets:
-                added += self.learner.collect(w)
-            since = now() - self.cfg.learn_days_back * 86400
-            params = aggregate(self.store.samples(since), self.cfg)
-            params["new_samples"] = added
-            self.store.save_params(params)
-            log.info("learning done: %d new closed positions, %d usable", added, params["n_sim"])
-            return params
+    def learn(self, wait: bool = True) -> dict | None:
+        """wait=False: if a learning pass is already running, return the latest params immediately."""
+        if not self._learn_lock.acquire(blocking=wait):
+            return self.store.latest_params()
+        try:
+            return self._learn()
+        finally:
+            self._learn_lock.release()
+
+    def _learn(self) -> dict:
+        added = 0
+        for w in self.cfg.wallets:
+            added += self.learner.collect(w)
+        since = now() - self.cfg.learn_days_back * 86400
+        params = aggregate(self.store.samples(since), self.cfg)
+        params["new_samples"] = added
+        self.store.save_params(params)
+        log.info("learning done: %d new closed positions, %d usable", added, params["n_sim"])
+        return params
 
     def analyze(self) -> list[Advice]:
         params = self.store.latest_params()
@@ -96,7 +104,7 @@ class App:
                     self.notify("🆕 <b>New position detected</b>\n" + advice_text(a, html=True))
         if closed and before:
             log.info("%d position(s) closed: re-learning", len(closed))
-            params = self.learn()
+            params = self.learn(wait=False) or {}
             msgs = [f"✅ <b>{len(closed)} position(s) closed</b>"]
             for addr in closed:
                 s = next((x for x in self.store.samples() if x.get("address") == addr), None)
@@ -134,7 +142,7 @@ class App:
         return t.hour >= self.cfg.digest_hour and self.store.get("last_digest") != today
 
     def digest(self, advices: list[Advice]) -> None:
-        params = self.learn()
+        params = self.learn(wait=False)
         self.notify(digest_text(advices, params, html=True))
         self.store.set("last_digest", datetime.now(ZoneInfo(self.cfg.timezone)).strftime("%Y-%m-%d"))
 
@@ -145,10 +153,13 @@ class App:
                  ", ".join(mask(w) for w in self.cfg.wallets), self.cfg.poll_minutes, self.cfg.timeframe)
         p = self.store.latest_params()
         if not p or now() - p.get("created", 0) > 86400:
-            try:
-                self.learn()
-            except Exception:
-                log.exception("initial learning failed (will retry later)")
+            # learn in the background: monitoring starts immediately with the rules learned so far
+            def _bg():
+                try:
+                    self.learn()
+                except Exception:
+                    log.exception("background learning failed (will retry at the daily digest)")
+            threading.Thread(target=_bg, daemon=True, name="learn").start()
         if self.tg_poll and self.cfg.telegram_commands:
             self.tg_poll.set_commands()
             threading.Thread(target=self._commands, daemon=True, name="tg-commands").start()
